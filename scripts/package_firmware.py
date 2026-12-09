@@ -3,17 +3,22 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+version_match = re.search(r'constexpr char VERSION\[\] = "(\d+\.\d+\.\d+)";', (ROOT / "src/main.cpp").read_text(encoding="utf-8"))
+if not version_match:
+    raise SystemExit("Firmware VERSION was not found in src/main.cpp")
+VERSION = version_match.group(1)
 BUILD = ROOT / ".pio/build/plus2"
 PIO = Path(os.environ.get("PLATFORMIO_CORE_DIR", Path.home() / ".platformio"))
 OUT = ROOT / "dist/firmware"
 OUT.mkdir(parents=True, exist_ok=True)
-APP = OUT / "HelperMic-0.4.0.bin"
-FULL = OUT / "HelperMic-0.4.0-full.bin"
+APP = OUT / f"HelperMic-{VERSION}.bin"
+FULL = OUT / f"HelperMic-{VERSION}-full.bin"
 shutil.copy2(BUILD / "firmware.bin", APP)
 esptool = PIO / "packages/tool-esptoolpy/esptool.py"
 boot_app = PIO / "packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin"
@@ -32,9 +37,9 @@ assert full[0x1000] == 0xE9, "Missing ESP32 bootloader"
     f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in [APP, FULL]
 ), encoding="utf-8")
 (OUT / "FLASH.txt").write_text(
-    "HelperMic 0.4.0 — M5StickC PLUS2\n\n"
-    "HelperMic-0.4.0-full.bin: complete image; flash at 0x0000.\n"
-    "HelperMic-0.4.0.bin: application only; flash at 0x10000, keep existing huge_app partition table.\n"
+    f"HelperMic {VERSION} — M5StickC PLUS2\n\n"
+    f"HelperMic-{VERSION}-full.bin: complete image; flash at 0x0000.\n"
+    f"HelperMic-{VERSION}.bin: application only; flash at 0x10000, keep existing huge_app partition table.\n"
     "The complete image overwrites the NVS area: pair the stick again after flashing it.\n"
     "For an application-only update, leave erase-all OFF to preserve saved Wi-Fi settings.\n"
     "Hold B for 5 seconds to enter app setup. See README.md for Android onboarding.\n",

@@ -5,7 +5,9 @@
 #include <M5Unified.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <esp_wifi.h>
 #include <WiFi.h>
+#include "WifiConnectionState.h"
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <atomic>
@@ -241,10 +243,10 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.4.0";
+constexpr char VERSION[] = "0.4.1";
 constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 320, HEADROOM = 1024;
 constexpr size_t MAX_REPLY = 16384, MAX_SETUP_HEADERS = 1536, MAX_SETUP_BODY = 1536;
-constexpr uint32_t WIFI_RETRY_MS = 10000, HEALTH_INTERVAL_MS = 10000, INBOX_INTERVAL_MS = 2000;
+constexpr uint32_t HEALTH_INTERVAL_MS = 10000, INBOX_INTERVAL_MS = 2000;
 constexpr uint16_t BG = 0x0841, MUTED = 0x94B2, LINE = 0x3186;
 constexpr uint16_t UI_BLUE = 0x2DDA, UI_RED = 0xFA49, UI_GREEN = 0x65CA;
 
@@ -264,7 +266,7 @@ bool companionMode = true, answerAI = false, configuring = false;
 bool recording = false, busy = false, resultPage = false, uiReady = false;
 bool aHeld = false, bHeld = false, pendingRecording = false, pendingSetup = false;
 bool wasConnected = false, phoneOnline = false, phoneReady = false;
-uint32_t aStart = 0, bStart = 0, lastDraw = 0, lastRetry = 0, lastHealth = 0, lastInbox = 0;
+uint32_t aStart = 0, bStart = 0, lastDraw = 0, lastHealth = 0, lastInbox = 0;
 String lastInboxId, pendingInboxId, pendingInboxTitle, pendingInboxText, pendingAck;
 uint8_t *storage = nullptr;
 int16_t *audio = nullptr;
@@ -284,6 +286,69 @@ struct WorkerState {
 SemaphoreHandle_t workerMutex = nullptr;
 std::atomic<bool> cancelWorker(false);
 
+using WifiConnection = helpermic::WifiConnectionState;
+portMUX_TYPE wifiStateMutex = portMUX_INITIALIZER_UNLOCKED;
+WifiConnection wifiConnection;
+bool coreFirstRetryUnused = true;
+
+WifiConnection wifiSnapshot() {
+  portENTER_CRITICAL(&wifiStateMutex);
+  const WifiConnection snapshot = wifiConnection;
+  portEXIT_CRITICAL(&wifiStateMutex);
+  return snapshot;
+}
+bool wifiReady() { return wifiSnapshot().ready(); }
+
+void wifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  const uint32_t now = millis();
+  // Arduino dispatches these on its event task. Only plain state is touched
+  // here; network commands, Strings and drawing stay outside this callback.
+  portENTER_CRITICAL(&wifiStateMutex);
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_START: wifiConnection.driverStarted(now); break;
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED: wifiConnection.associated(now); break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      if (info.got_ip.ip_info.ip.addr) wifiConnection.gotIp(now);
+      break;
+    case ARDUINO_EVENT_WIFI_STA_LOST_IP: wifiConnection.lostIp(now); break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
+      const uint8_t reason = info.wifi_sta_disconnected.reason ? info.wifi_sta_disconnected.reason : WIFI_REASON_UNSPECIFIED;
+      const bool coreRetried = coreFirstRetryUnused && reason != WIFI_REASON_ASSOC_LEAVE;
+      if (coreRetried) coreFirstRetryUnused = false;
+      wifiConnection.disconnected(now, reason, coreRetried);
+      break;
+    }
+    case ARDUINO_EVENT_WIFI_STA_STOP: wifiConnection.stopped(now); break;
+    default: break;
+  }
+  portEXIT_CRITICAL(&wifiStateMutex);
+}
+
+const char *wifiReasonLabel(uint8_t reason) {
+  switch (reason) {
+    case WIFI_REASON_AUTH_EXPIRE: return "AUTH TIMEOUT/EXPIRED";
+    case WIFI_REASON_AUTH_LEAVE: return "AP DEAUTHENTICATED";
+    case WIFI_REASON_ASSOC_EXPIRE: return "ASSOCIATION EXPIRED";
+    case WIFI_REASON_ASSOC_LEAVE: return "LINK LEFT";
+    case WIFI_REASON_BEACON_TIMEOUT: return "BEACON TIMEOUT";
+    case WIFI_REASON_NO_AP_FOUND: return "HOTSPOT NOT FOUND";
+    case WIFI_REASON_AUTH_FAIL: return "AUTH REJECTED";
+    case WIFI_REASON_ASSOC_FAIL: return "ASSOCIATION FAILED";
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT: return "HANDSHAKE TIMEOUT";
+    default: return "LINK DISCONNECTED";
+  }
+}
+
+const char *wifiPhaseLabel(WifiConnection::Phase phase) {
+  switch (phase) {
+    case WifiConnection::Phase::Starting: return "STARTING WIFI";
+    case WifiConnection::Phase::Connecting: return "CONNECTING TO HOTSPOT";
+    case WifiConnection::Phase::WaitingForIp: return "WAITING FOR IP";
+    default: return "WAITING FOR HOTSPOT";
+  }
+}
+
 bool validToken(const String &token) {
   if (token.length() != 64) return false;
   for (size_t i = 0; i < token.length(); ++i)
@@ -302,8 +367,9 @@ void header() {
   ui.setTextWrap(false, false); ui.setTextColor(MUTED);
   ui.setCursor(10, 8); ui.print("HELPERMIC "); ui.print(VERSION);
   ui.setCursor(122, 8);
-  ui.setTextColor(WiFi.status() == WL_CONNECTED ? UI_GREEN : MUTED);
-  ui.print(WiFi.status() == WL_CONNECTED ? "WiFi OK" : "WiFi --");
+  const bool connected = wifiReady();
+  ui.setTextColor(connected ? UI_GREEN : MUTED);
+  ui.print(connected ? "WiFi OK" : "WiFi --");
   ui.setTextColor(MUTED); ui.setCursor(202, 8);
   ui.printf("%d%%", int(M5.Power.getBatteryLevel()));
   ui.drawFastHLine(10, 22, 220, LINE);
@@ -331,11 +397,12 @@ void draw() {
     }
     footer("M5 up / hold REC   B down");
   } else {
+    const WifiConnection connection = wifiSnapshot();
     const uint16_t accent = recording ? UI_RED : UI_BLUE;
     ui.fillCircle(15, 35, 4, accent); ui.setTextColor(TFT_WHITE);
     ui.setCursor(25, 31);
     if (busy || recording) ui.print(title);
-    else if (WiFi.status() != WL_CONNECTED) ui.print("WAITING FOR HOTSPOT");
+    else if (!connection.ready()) ui.print(wifiPhaseLabel(connection.phase()));
     else if (!companionMode) ui.print("READY / DIRECT API");
     else ui.print(phoneOnline && phoneReady ? "PHONE READY" : phoneOnline ? "CHECK MODEL IN APP" : "OPEN HELPERMIC APP");
     if (busy) {
@@ -345,22 +412,32 @@ void draw() {
         ui.fillRoundRect(87 + i * 14, 81 - h / 2, 7, h, 3, UI_BLUE);
       }
       footer("Hold B: cancel + setup");
-    } else {
+    } else if (recording) {
       ui.setTextSize(2); ui.setCursor(10, 47); ui.printf("%04.1f / 30s", double(used) / RATE);
       for (int i = 0; i < 36; ++i) {
-        const int h = recording ? 2 + int(level * (0.25f + 0.75f * fabsf(sinf(i * 0.7f + millis() * 0.008f)))) : 2;
+        const int h = 2 + int(level * (0.25f + 0.75f * fabsf(sinf(i * 0.7f + millis() * 0.008f))));
         ui.fillRoundRect(12 + i * 6, 84 - h / 2, 3, h, 1, accent);
       }
-      if (recording) {
-        ui.fillRoundRect(10, 103, 220, 5, 2, LINE);
-        const int w = int(220.0 * used / LIMIT);
-        if (w > 0) ui.fillRoundRect(10, 103, w, 5, 2, accent);
-      } else {
-        ui.setTextSize(1); ui.setTextColor(MUTED); ui.setCursor(10, 101);
-        if (WiFi.status() == WL_CONNECTED) ui.print("PHONE " + WiFi.gatewayIP().toString());
-        else ui.printf("Retry every 10s: %us", unsigned((WIFI_RETRY_MS - min(uint32_t(millis() - lastRetry), WIFI_RETRY_MS)) / 1000));
-      }
-      footer(recording ? "Release M5 to send" : "Hold M5: REC   Hold B: setup");
+      ui.fillRoundRect(10, 103, 220, 5, 2, LINE);
+      const int w = int(220.0 * used / LIMIT);
+      if (w > 0) ui.fillRoundRect(10, 103, w, 5, 2, accent);
+      footer("Release M5 to send");
+    } else {
+      ui.setTextSize(1); ui.setTextColor(MUTED);
+      ui.setCursor(10, 50); ui.print("SSID "); ui.print(ssid.substring(0, 30));
+      ui.setCursor(10, 68);
+      if (connection.ready()) ui.print("PHONE " + WiFi.gatewayIP().toString());
+      else if (connection.phase() == WifiConnection::Phase::Waiting)
+        ui.printf("Retry in %us (every 10s)", unsigned((connection.retryInMs(millis()) + 999) / 1000));
+      else ui.print("Allowing up to 30s to connect");
+      ui.setCursor(10, 86);
+      if (connection.lastReason()) ui.printf("Last %u: %s", unsigned(connection.lastReason()), wifiReasonLabel(connection.lastReason()));
+      else ui.print("2.4 GHz phone hotspot");
+      ui.setCursor(10, 101);
+      if (connection.lastError() == WifiConnection::WatchdogError) ui.print("Connection timeout: restarting");
+      else if (connection.lastError()) ui.printf("WiFi command: 0x%04X", unsigned(connection.lastError()));
+      else if (connection.ready() && companionMode && !phoneOnline) ui.print("WiFi up; check app connection");
+      footer("Hold M5: REC   Hold B: setup");
     }
   }
   ui.pushSprite(0, 0); lastDraw = millis();
@@ -527,37 +604,75 @@ void handleSetupClient() {
   }
   if (!setupClient.connected() && !setupClient.available()) resetSetupClient();
 }
+void restartWifiDriver() {
+  portENTER_CRITICAL(&wifiStateMutex);
+  wifiConnection.start(millis());
+  portEXIT_CRITICAL(&wifiStateMutex);
+  // STA_START is the barrier separating old disconnect/stop events from this
+  // generation. No connect is issued until both start and configuration finish.
+  WiFi.setAutoReconnect(false);
+  esp_err_t result = ESP_OK;
+  if (!WiFi.mode(WIFI_OFF) || !WiFi.mode(WIFI_STA)) result = ESP_FAIL;
+  if (result == ESP_OK && !WiFi.config(IPAddress(), IPAddress(), IPAddress())) result = ESP_FAIL;
+  if (result == ESP_OK) {
+    wifi_config_t config{};
+    memcpy(config.sta.ssid, ssid.c_str(), min(ssid.length(), sizeof(config.sta.ssid)));
+    memcpy(config.sta.password, password.c_str(), min(password.length(), sizeof(config.sta.password)));
+    config.sta.scan_method = WIFI_FAST_SCAN;
+    config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    config.sta.threshold.rssi = -127;
+    config.sta.threshold.authmode = password.isEmpty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    config.sta.pmf_cfg.capable = true;
+    result = esp_wifi_set_config(WIFI_IF_STA, &config);
+  }
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&wifiStateMutex);
+  wifiConnection.configured(now, result);
+  portEXIT_CRITICAL(&wifiStateMutex);
+}
 void startStation() {
   configuring = false; leaveSetupAt = 0; phoneOnline = false; phoneReady = false; wasConnected = false;
-  resetSetupClient(); setupServer.end(); WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(false);
-  lastRetry = millis(); lastHealth = millis() - HEALTH_INTERVAL_MS; lastInbox = millis() - INBOX_INTERVAL_MS;
-  WiFi.begin(ssid.c_str(), password.c_str());
+  resetSetupClient(); setupServer.end();
+  lastHealth = millis() - HEALTH_INTERVAL_MS; lastInbox = millis() - INBOX_INTERVAL_MS;
+  restartWifiDriver();
   resultPage = false; busy = false; title = "WAITING FOR HOTSPOT"; draw();
 }
 void startPortal() {
   configuring = true; busy = false; recording = false; resultPage = false;
   pendingRecording = false; pendingSetup = false; leaveSetupAt = 0; aHeld = false; bHeld = false;
   pendingInboxId = ""; pendingInboxTitle = ""; pendingInboxText = ""; pendingAck = ""; lastInboxId = "";
+  portENTER_CRITICAL(&wifiStateMutex);
+  wifiConnection.disable();
+  portEXIT_CRITICAL(&wifiStateMutex);
+  phoneOnline = false; phoneReady = false; wasConnected = false;
   M5.Mic.end(); resetSetupClient(); setupServer.end();
-  WiFi.disconnect(false, false); WiFi.mode(WIFI_AP);
   apPassword = String(10000000UL + (esp_random() % 90000000UL));
-  if (!WiFi.softAP("HelperMic-Setup", apPassword.c_str())) {
+  if (!WiFi.mode(WIFI_OFF) || !WiFi.mode(WIFI_AP) || !WiFi.softAP("HelperMic-Setup", apPassword.c_str())) {
     configuring = false; error("Could not start setup WiFi. Restart the stick."); return;
   }
   setupServer.begin(); setupServer.setNoDelay(true); draw();
 }
 void serviceWifi() {
-  const bool connected = WiFi.status() == WL_CONNECTED;
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&wifiStateMutex);
+  const WifiConnection::Action action = wifiConnection.takeAction(now);
+  portEXIT_CRITICAL(&wifiStateMutex);
+  if (action == WifiConnection::Action::Restart) restartWifiDriver();
+  else if (action == WifiConnection::Action::Connect) {
+    // Unlike WiFi.begin(), this does not early-return on Arduino 2.0.17's stale
+    // WL_CONNECTED status after AUTH_EXPIRE. Association/IP events are truth.
+    const esp_err_t result = esp_wifi_connect();
+    const uint32_t finishedAt = millis();
+    portENTER_CRITICAL(&wifiStateMutex);
+    wifiConnection.connectResult(finishedAt, result, result == ESP_ERR_WIFI_STATE);
+    portEXIT_CRITICAL(&wifiStateMutex);
+  }
+  const bool connected = wifiReady();
   if (connected != wasConnected) {
     wasConnected = connected;
     phoneOnline = false; phoneReady = false; lastHealth = millis() - HEALTH_INTERVAL_MS;
     if (connected && !companionMode) configTime(0, 0, "pool.ntp.org", "time.google.com");
     if (!recording && !busy) draw();
-  }
-  if (!connected && millis() - lastRetry >= WIFI_RETRY_MS) {
-    lastRetry = millis();
-    WiFi.disconnect(false, false); WiFi.begin(ssid.c_str(), password.c_str());
   }
 }
 
@@ -598,7 +713,7 @@ bool requestHttp(const String &url, const String &auth, const char *method, cons
                  uint8_t *data, size_t count, String &response, String &detail, int &status,
                  uint16_t timeout = 10000, bool useExtraCA = false) {
   if (cancelWorker.load()) { detail = "Cancelled"; return false; }
-  if (WiFi.status() != WL_CONNECTED) { detail = "Wi-Fi offline. Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds."; return false; }
+  if (!wifiReady()) { detail = "Wi-Fi offline. Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds."; return false; }
   const bool secure = url.startsWith("https://");
   if (!secure && !url.startsWith("http://")) { detail = "Invalid HTTP/HTTPS API URL"; return false; }
   if (secure && time(nullptr) < 1700000000) {
@@ -678,7 +793,7 @@ void performPhoneRecording() {
       if (cancelWorker.load()) break;
       // Let the main loop's 10-second Wi-Fi reconnection recover an accepted
       // job. Polling is safe to retry; submitting the WAV again is not.
-      if (WiFi.status() != WL_CONNECTED) { setStage(JobStage::Connecting); continue; }
+      if (!wifiReady()) { setStage(JobStage::Connecting); continue; }
       if ((status > 0 && status < 500) || ++consecutiveErrors >= 5) { finishWorker(false, "PHONE ERROR", detail); return; }
       continue;
     }
@@ -840,7 +955,7 @@ void serviceInboxDisplay() {
 void sendRecording() {
   recording = false; M5.Mic.end(); level = 0;
   if (used < RATE / 4) { error("Recording too short. Hold M5 while speaking."); return; }
-  if (WiFi.status() != WL_CONNECTED) { error("Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds. Hold B for setup."); return; }
+  if (!wifiReady()) { error("Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds. Hold B for setup."); return; }
   working("SENDING VOICE", companionMode ? "Sending to phone..." : "Sending to API...");
   if (workerActive()) pendingRecording = true;
   else startWorker(JobKind::Recording);
@@ -861,7 +976,7 @@ void setup() {
   storage = reinterpret_cast<uint8_t *>(heap_caps_malloc(HEADROOM + LIMIT * 2 + 64, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (storage) audio = reinterpret_cast<int16_t *>(storage + HEADROOM);
   if (!prefs.begin("helpermic", false)) { error("Settings memory unavailable. Restart the stick."); uiReady = false; return; }
-  loadConfig(); WiFi.persistent(false); M5.update();
+  loadConfig(); WiFi.persistent(false); WiFi.setAutoReconnect(false); WiFi.onEvent(wifiEvent); M5.update();
   if (ssid.isEmpty() || (companionMode && !validToken(phoneToken)) || M5.BtnB.isPressed()) startPortal();
   else startStation();
 }
@@ -901,7 +1016,7 @@ void loop() {
   }
   if (M5.BtnA.wasReleased() && aHeld) { aHeld = false; if (resultPage && topLine) { --topLine; draw(); } }
   if (M5.BtnB.wasReleased() && bHeld) { bHeld = false; if (resultPage && topLine + 5 < lines.size()) { ++topLine; draw(); } }
-  if (!busy && !recording && !workerActive() && companionMode && WiFi.status() == WL_CONNECTED) {
+  if (!busy && !recording && !workerActive() && companionMode && wifiReady()) {
     if (millis() - lastHealth >= HEALTH_INTERVAL_MS) { lastHealth = millis(); startWorker(JobKind::Health); }
     else if (millis() - lastInbox >= INBOX_INTERVAL_MS) {
       lastInbox = millis();

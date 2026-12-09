@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import io.helpermic.companion.asr.ModelRepository
 import io.helpermic.companion.core.CompanionManager
 import io.helpermic.companion.data.AppSettings
+import io.helpermic.companion.net.SetupConnectionException
+import io.helpermic.companion.net.SetupConnectionProblem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -32,17 +34,23 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
     val modelRevision = _modelRevision.asStateFlow()
     private val _stick = MutableStateFlow<String?>(null)
     val stick = _stick.asStateFlow()
+    private val _setupProblem = MutableStateFlow<SetupConnectionProblem?>(null)
+    val setupProblem = _setupProblem.asStateFlow()
     private var downloadJob: Job? = null
 
     fun announce(message: String) { _notice.tryEmit(message) }
     fun start() = operation("Включаем связь…") { manager.start() }
     fun stop() { manager.stop() }
     fun inspect() = operation("Ищем HelperMic…") {
+        _setupProblem.value = null
+        _stick.value = null
         val device = manager.inspectStick()
         _stick.value = "${device.device} · ${device.version}"
         announce("Стик найден. Теперь передай ему данные точки доступа")
     }
     fun provision(ssid: String, password: String) = operation("Передаём настройки стику…") {
+        _setupProblem.value = null
+        _stick.value = null
         val device = manager.provisionStick(ssid, password)
         _stick.value = "${device.device} · ${device.version}"
         announce("Сохранено. Включи точку доступа телефона и связь с HelperMic")
@@ -103,7 +111,12 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
             _operation.value = label
             try { action() }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { announce(error.message ?: "Не удалось выполнить действие") }
+            catch (error: Exception) {
+                if (error is SetupConnectionException) {
+                    _setupProblem.value = error.problem
+                    announce(error.problem.title)
+                } else announce(error.message ?: "Не удалось выполнить действие")
+            }
             finally { _operation.value = null }
         }
     }

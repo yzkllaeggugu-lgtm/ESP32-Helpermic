@@ -143,7 +143,7 @@ private fun HelperApp(vm: HelperViewModel) {
                 }
                 Text("helpermic", Modifier.padding(start = 9.dp), fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.8).sp)
                 Spacer(Modifier.weight(1f))
-                Text("0.4", color = Muted, fontSize = 12.sp)
+                Text(BuildConfig.VERSION_NAME, color = Muted, fontSize = 12.sp)
                 IconButton(onClick = { showHelp = true }, modifier = Modifier.size(40.dp)) {
                     Icon(Icons.AutoMirrored.Rounded.HelpOutline, "Как пользоваться", tint = Muted, modifier = Modifier.size(21.dp))
                 }
@@ -187,7 +187,7 @@ private fun HelperApp(vm: HelperViewModel) {
                 Text("Короткое M5 — прокрутка вверх. Маленькая B — вниз. Удержание B 5 секунд — настройка подключения.")
                 Text("Телефон держит точку доступа и обрабатывает звук в фоне. После настройки оставь связь включённой. Для работы без интернета отключи ответ ИИ и скачай модель речи.")
                 Text("Яндекс-клавиатура не принимает запись стика через публичный API. Локальный Whisper работает с самой записью; микрофон телефона приложению не нужен.", color = Muted)
-                Text("HelperMic 0.4.0 · Android 10+ · ARM64\nWhisper.cpp / GGML — MIT. Модели Whisper — MIT. Лицензии включены в APK.", fontSize = 12.sp, color = Muted)
+                Text("HelperMic ${BuildConfig.VERSION_NAME} · Android 10+ · ARM64\nWhisper.cpp / GGML — MIT. Модели Whisper — MIT. Лицензии включены в APK.", fontSize = 12.sp, color = Muted)
             }
         },
         confirmButton = { TextButton(onClick = { showHelp = false }) { Text("Понятно") } },
@@ -289,6 +289,8 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
 @Composable
 private fun SetupContent(settings: AppSettings, operation: String?, stick: String?, vm: HelperViewModel,
                          openWifi: () -> Unit, openHotspot: () -> Unit) {
+    val context = LocalContext.current
+    val setupProblem by vm.setupProblem.collectAsStateWithLifecycle()
     var ssid by rememberSaveable(settings.hotspotSsid) { mutableStateOf(settings.hotspotSsid) }
     var password by remember(settings.hotspotPassword) { mutableStateOf(settings.hotspotPassword) }
     Column(Modifier.padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
@@ -296,6 +298,21 @@ private fun SetupContent(settings: AppSettings, operation: String?, stick: Strin
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = openWifi, modifier = Modifier.weight(1f)) { Text("Wi-Fi телефона", fontSize = 12.sp) }
             OutlinedButton(onClick = vm::inspect, enabled = operation == null, modifier = Modifier.weight(1f)) { Text("Найти стик", fontSize = 12.sp) }
+        }
+        setupProblem?.let { problem ->
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Danger.copy(alpha = 0.08f)).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                Text(problem.title, color = Danger, fontWeight = FontWeight.SemiBold)
+                Text(problem.message, color = Cream, fontSize = 12.sp, lineHeight = 18.sp)
+                if (problem.showVpnSettings) OutlinedButton(
+                    onClick = { openSettings(context, Settings.ACTION_VPN_SETTINGS, vm) }, modifier = Modifier.fillMaxWidth(),
+                ) { Text("Настройки VPN") }
+                OutlinedButton(onClick = vm::inspect, enabled = operation == null, modifier = Modifier.fillMaxWidth()) {
+                    Text("Проверить снова")
+                }
+                Text("Проверка только читает сведения о стике. Для сохранения данных нажми «Передать настройки стику».",
+                    color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+            }
         }
         if (stick != null) Text("✓ $stick", color = Lime, fontSize = 12.sp)
         HorizontalDivider(color = Outline)

@@ -21,12 +21,14 @@ jobs:
           path: ~/.platformio
           key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
       - run: pip install platformio==6.1.18
+      - name: Verify Wi-Fi reconnect scenarios
+        run: python scripts/test_wifi_connection.py
       - run: pio run
       - name: Package application and complete flash image
         run: python scripts/package_firmware.py
       - uses: actions/upload-artifact@v4
         with:
-          name: HelperMic-0.4.0-firmware
+          name: HelperMic-0.4.1-firmware
           if-no-files-found: error
           path: dist/firmware/
   android:
@@ -50,17 +52,17 @@ jobs:
       - name: Name APK
         run: |
           mkdir -p dist/android
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/HelperMic-0.4.0.apk
-          sha256sum dist/android/HelperMic-0.4.0.apk > dist/android/SHA256SUMS.txt
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/HelperMic-0.4.1.apk
+          sha256sum dist/android/HelperMic-0.4.1.apk > dist/android/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: HelperMic-0.4.0-android
+          name: HelperMic-0.4.1-android
           if-no-files-found: error
           path: dist/android/
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: HelperMic-0.4.0-checks
+          name: HelperMic-0.4.1-checks
           path: |
             android/app/build/reports/tests/testDebugUnitTest/
             android/app/build/reports/lint-results-debug.html

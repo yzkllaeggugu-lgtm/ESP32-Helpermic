@@ -3,6 +3,7 @@ package io.helpermic.companion.core
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
+import io.helpermic.companion.BuildConfig
 import io.helpermic.companion.asr.ModelRepository
 import io.helpermic.companion.asr.OfflineRecognizer
 import io.helpermic.companion.data.AppSettings
@@ -175,7 +176,7 @@ class CompanionManager private constructor(context: Context) {
         if (request.method == "GET" && request.path == "/v1/health") {
             val reason = readinessError(_settings.value)
             return response(200, JSONObject().put("protocol", 1).put("ready", reason == null)
-                .put("version", "0.4.0").put("reason", reason ?: "")
+                .put("version", BuildConfig.VERSION_NAME).put("reason", reason ?: "")
                 .put("busy", _bridge.value.activeJob?.status?.finished == false))
         }
         if (request.method == "POST" && request.path == "/v1/jobs") {

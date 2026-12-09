@@ -1,6 +1,7 @@
 package io.helpermic.companion.asr
 
 import android.content.Context
+import io.helpermic.companion.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -147,7 +148,7 @@ class ModelRepository(context: Context) {
                 connectTimeout = 20_000
                 readTimeout = 30_000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "HelperMic-Android/0.4.0")
+                setRequestProperty("User-Agent", "HelperMic-Android/${BuildConfig.VERSION_NAME}")
                 setRequestProperty("Accept-Encoding", "identity")
             }
             try {

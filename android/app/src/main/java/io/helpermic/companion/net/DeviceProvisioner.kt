@@ -5,59 +5,56 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import io.helpermic.companion.data.StickInfo
+import kotlinx.coroutines.CancellationException
 import okhttp3.ConnectionPool
 import okhttp3.Dns
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONObject
 import java.io.IOException
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 
 internal class DeviceProvisioner(context: Context) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
 
-    suspend fun inspect(): StickInfo = inspect(client(wifi()))
+    suspend fun inspect(): StickInfo = withSelectedWifi { it.inspect() }
 
     suspend fun provision(ssid: String, password: String, token: String): StickInfo {
         validateWifi(ssid, password)
-        val client = client(wifi())
-        val info = inspect(client)
-        val payload = JSONObject().put("protocol", 1).put("ssid", ssid).put("password", password)
-            .put("phone_port", 8765).put("token", token)
-        val request = Request.Builder().url("http://192.168.4.1/api/provision")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
-        val result = HttpTransport.execute(client, request, 8_192)
-        if (result.code !in 200..299) {
-            val detail = runCatching { JSONObject(result.text).optString("error") }.getOrNull()
-            throw IOException("Стик не принял настройки (HTTP ${result.code})" + if (!detail.isNullOrBlank()) ": ${detail.take(180)}" else "")
-        }
-        return info
+        return withSelectedWifi { it.provision(ssid, password, token) }
     }
 
-    private suspend fun inspect(client: OkHttpClient): StickInfo {
-        val result = HttpTransport.execute(client, Request.Builder().url("http://192.168.4.1/api/info").get().build(), 8_192)
-        if (result.code != 200) throw IOException("Не удалось прочитать данные стика (HTTP ${result.code})")
-        val json = runCatching { JSONObject(result.text) }.getOrElse { throw IOException("По этому адресу нет HelperMic") }
-        val info = StickInfo(json.optInt("protocol"), json.optString("device"), json.optString("version"))
-        require(info.protocol == 1 && info.device.startsWith("HelperMic")) {
-            "Нужна прошивка HelperMic 0.4.0 или новее с протоколом приложения v1"
+    private suspend fun <T> withSelectedWifi(action: suspend (StickSetupExchange) -> T): T {
+        try {
+            // Select a fresh Network for every user-initiated retry, including after a VPN toggle.
+            val network = wifi()
+            return action(StickSetupExchange(client(network), ensureSelectedNetwork = {
+                check(isSetupWifi(network)) { "Сеть стика изменилась. Подключись к HelperMic-Setup ещё раз." }
+            }))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            throw SetupNetworkErrors.explain(error, vpnActive())
         }
-        return info
     }
 
-    private fun wifi(): Network {
-        val networks = connectivity.allNetworks.filter {
-            connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        }
-        return networks.firstOrNull { network ->
-            connectivity.getLinkProperties(network)?.linkAddresses?.any {
-                it.address.hostAddress?.startsWith("192.168.4.") == true
-            } == true
-        } ?: throw IOException("Подключитесь в настройках Wi-Fi к HelperMic-Setup. Пароль показан на экране стика. Если Android спросит, останьтесь в сети без интернета.")
+    private fun wifi(): Network = connectivity.allNetworks.firstOrNull(::isSetupWifi)
+        ?: throw IOException("Не найдена Wi-Fi сеть HelperMic-Setup. Пароль показан на экране стика.")
+
+    private fun isSetupWifi(network: Network): Boolean {
+        val capabilities = connectivity.getNetworkCapabilities(network) ?: return false
+        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+            !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return false
+        return connectivity.getLinkProperties(network)?.linkAddresses?.any {
+            it.address is Inet4Address && it.address.hostAddress?.startsWith("192.168.4.") == true
+        } == true
     }
+
+    private fun vpnActive(): Boolean = runCatching {
+        connectivity.activeNetwork?.let { connectivity.getNetworkCapabilities(it) }
+            ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    }.getOrDefault(false)
 
     private fun client(network: Network) = OkHttpClient.Builder()
         .socketFactory(network.socketFactory)
