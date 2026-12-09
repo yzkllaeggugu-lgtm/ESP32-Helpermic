@@ -251,7 +251,7 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.5.2";
+constexpr char VERSION[] = "0.5.3";
 // Requested fixed phone-hotspot password. Public in repo and firmware.
 constexpr char HOTSPOT_PASSWORD[] = "987456654123";
 constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 320, HEADROOM = 1024;
@@ -293,6 +293,7 @@ int16_t *audio = nullptr;
 size_t used = 0;
 float level = 0;
 std::vector<String> lines;
+std::vector<uint8_t> lineStyles;
 size_t topLine = 0;
 
 enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording, BluetoothHello, Pairing };
@@ -470,7 +471,12 @@ void draw() {
     ui.printf("%u/%u", unsigned(topLine + 1), unsigned(lines.size()));
     ui.setFont(&fonts::efontCN_12); ui.setTextSize(1); ui.setTextColor(TFT_WHITE);
     for (size_t i = 0; i < 5 && topLine + i < lines.size(); ++i) {
-      ui.setCursor(10, 42 + i * 14); ui.print(lines[topLine + i]);
+      const uint8_t style = topLine + i < lineStyles.size() ? lineStyles[topLine + i] : 0;
+      const int y = 42 + int(i) * 14;
+      if (style == 2 || style == 4) ui.fillRoundRect(7, y - 2, 226, 14, 3, style == 2 ? 0x2104 : 0x10A3);
+      ui.setTextColor(style == 1 ? UI_BLUE : style == 2 || style == 4 ? UI_GREEN : style == 3 ? MUTED : TFT_WHITE);
+      ui.setCursor(style == 2 || style == 4 ? 12 : 10, y);
+      ui.print(lines[topLine + i]);
     }
     footer("M5 up / hold REC   B down");
   } else {
@@ -534,36 +540,130 @@ void draw() {
   }
   ui.pushSprite(0, 0); lastDraw = millis();
 }
+// ESP32 renders a compact, dependency-free version of Markdown and LaTeX.
+// The original answer remains available in the Android companion app.
+String compactMath(String value) {
+  value.replace("\\left", ""); value.replace("\\right", "");
+  static const char *names[][2] = {
+    {"\\times", "×"}, {"\\cdot", "·"}, {"\\pm", "±"}, {"\\neq", "≠"},
+    {"\\leq", "≤"}, {"\\geq", "≥"}, {"\\le", "≤"}, {"\\ge", "≥"},
+    {"\\infty", "∞"}, {"\\pi", "π"}, {"\\alpha", "α"}, {"\\beta", "β"},
+    {"\\gamma", "γ"}, {"\\theta", "θ"}, {"\\lambda", "λ"},
+    {"\\Delta", "Δ"}, {"\\sum", "Σ"}, {"\\int", "∫"},
+    {"\\rightarrow", "→"}, {"\\to", "→"}, {"\\approx", "≈"},
+    {"\\quad", " "}, {"\\,", " "}, {"\\;", " "}, {"\\%", "%"},
+    {"\\text", ""}, {"\\mathrm", ""}
+  };
+  for (const auto &item : names) value.replace(item[0], item[1]);
+  // One level of fractions and square roots; complex math falls back to text.
+  for (int pass = 0; pass < 12; ++pass) {
+    int pos = value.indexOf("\\frac{");
+    if (pos < 0) break;
+    int a = value.indexOf('}', pos + 6);
+    if (a < 0 || a + 1 >= int(value.length()) || value[a + 1] != '{') break;
+    int b = value.indexOf('}', a + 2);
+    if (b < 0) break;
+    value = value.substring(0, pos) + "(" + value.substring(pos + 6, a)
+      + ")/(" + value.substring(a + 2, b) + ")" + value.substring(b + 1);
+  }
+  for (int pass = 0; pass < 12; ++pass) {
+    int pos = value.indexOf("\\sqrt{");
+    if (pos < 0) break;
+    int end = value.indexOf('}', pos + 6);
+    if (end < 0) break;
+    value = value.substring(0, pos) + "√(" + value.substring(pos + 6, end) + ")" + value.substring(end + 1);
+  }
+  value.replace("\\(", ""); value.replace("\\)", "");
+  value.replace("\\[", ""); value.replace("\\]", "");
+  value.replace("$$", ""); value.replace("$", "");
+  value.replace("\\{", "{"); value.replace("\\}", "}");
+  return value;
+}
+String compactMarkdownLine(String text, uint8_t &kind, bool &fenced) {
+  text.trim();
+  if ((text.length() >= 3 && text[0] == char(96) && text[1] == char(96) && text[2] == char(96))
+     || text.startsWith("~~~")) {
+    fenced = !fenced; kind = 2; return fenced ? "CODE:" : "";
+  }
+  if (fenced) { kind = 2; return text; }
+  if (text.startsWith("#")) {
+    while (text.startsWith("#")) text.remove(0, 1);
+    text.trim(); kind = 1;
+  } else if (text.startsWith(">")) {
+    text.remove(0, 1); text.trim(); text = "│ " + text; kind = 3;
+  } else if (text.startsWith("- [ ] ") || text.startsWith("- [x] ") || text.startsWith("- [X] ")) {
+    text = (text[3] == ' ' ? "☐ " : "☑ ") + text.substring(6);
+  } else if (text.startsWith("- ") || text.startsWith("* ") || text.startsWith("+ ")) {
+    text = "• " + text.substring(2);
+  }
+  if (text.startsWith("$$") || text.startsWith("\\[")) kind = 4;
+  text = compactMath(text);
+  text.replace("**", ""); text.replace("__", ""); text.replace("~~", "");
+  if (text.length() >= 2 && text[0] == char(96) && text[text.length()-1] == char(96)) {
+    text.remove(0, 1); text.remove(text.length()-1); kind = 2;
+  } else text.replace(String(char(96)), "");
+  for (int pass = 0; pass < 12; ++pass) {
+    int l = text.indexOf('['), m = l < 0 ? -1 : text.indexOf("](", l);
+    int end = m < 0 ? -1 : text.indexOf(')', m + 2);
+    if (end < 0) break;
+    text = text.substring(0, l) + text.substring(l + 1, m) + text.substring(end + 1);
+  }
+  return text;
+}
 void showResult(const String &name, const String &text) {
   recording = false; busy = false; resultPage = true; title = name;
-  lines.clear(); topLine = 0; String line, word;
+  lines.clear(); lineStyles.clear(); topLine = 0;
   ui.setFont(&fonts::efontCN_12); ui.setTextSize(1);
-  auto flushWord = [&]() {
-    if (word.isEmpty()) return;
-    String joined = line.length() ? line + " " + word : word;
-    if (ui.textWidth(joined.c_str()) <= 218) { line = joined; word = ""; return; }
-    if (line.length()) { lines.push_back(line); line = ""; }
-    for (size_t j = 0; j < word.length();) {
-      const unsigned char c = word[j]; size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-      if (j + n > word.length()) n = word.length() - j;
-      const String ch = word.substring(j, j + n);
-      if (line.length() && ui.textWidth((line + ch).c_str()) > 218) { lines.push_back(line); line = ""; }
-      line += ch; j += n;
+  bool codeFence = false;
+  auto addWrapped = [&](String content, uint8_t style) {
+    if (lines.size() >= 500) return;
+    if (content.isEmpty()) { lines.push_back(""); lineStyles.push_back(style); return; }
+    String line, word;
+    const int width = style == 2 || style == 4 ? 208 : 218;
+    auto commit = [&]() {
+      if (lines.size() >= 500) return;
+      lines.push_back(line); lineStyles.push_back(style); line = "";
+    };
+    auto flushWord = [&]() {
+      if (word.isEmpty()) return;
+      const String candidate = line.isEmpty() ? word : line + " " + word;
+      if (ui.textWidth(candidate.c_str()) <= width) { line = candidate; word = ""; return; }
+      if (!line.isEmpty()) commit();
+      for (size_t j = 0; j < word.length();) {
+        const uint8_t c = uint8_t(word[j]);
+        size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        if (j + n > word.length()) n = word.length() - j;
+        const String letter = word.substring(j, j + n);
+        if (!line.isEmpty() && ui.textWidth((line + letter).c_str()) > width) commit();
+        line += letter; j += n;
+      }
+      word = "";
+    };
+    for (size_t i = 0; i < content.length();) {
+      const uint8_t c = uint8_t(content[i]);
+      const size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+      if (c == ' ' || c == '\t') flushWord();
+      else if (i + n <= content.length()) word += content.substring(i, i + n);
+      i += n;
     }
-    word = "";
+    flushWord();
+    if (!line.isEmpty()) commit();
   };
-  for (size_t i = 0; i < text.length() && i < 6000;) {
-    const unsigned char c = text[i]; const size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-    if (i + n > text.length() || i + n > 6000) break;
-    if (c == '\r' || c == '\n' || c == ' ' || c == '\t') {
-      flushWord(); if (c == '\n') { lines.push_back(line); line = ""; }
-    } else word += text.substring(i, i + n);
-    i += n;
+  String raw = text.substring(0, std::min(size_t(text.length()), size_t(6000)));
+  raw.replace("\r\n", "\n");
+  for (size_t from = 0; from < raw.length() && lines.size() < 500;) {
+    int end = raw.indexOf('\n', from);
+    if (end < 0) end = raw.length();
+    String segment = raw.substring(from, size_t(end));
+    uint8_t style = 0;
+    segment = compactMarkdownLine(segment, style, codeFence);
+    addWrapped(segment, style);
+    from = size_t(end) + 1;
   }
-  flushWord();
-  if (line.length() || lines.empty()) lines.push_back(line.length() ? line : "(empty)");
+  if (lines.empty()) { lines.push_back("(empty)"); lineStyles.push_back(0); }
   draw();
 }
+
 void error(const String &text) { showResult("ERROR", text); }
 void working(const char *name, const char *detail) {
   busy = true; resultPage = false; title = name; message = detail; draw();

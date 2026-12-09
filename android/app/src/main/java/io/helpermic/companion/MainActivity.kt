@@ -5,6 +5,17 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.media.MediaPlayer
 import android.media.AudioAttributes
+import android.widget.TextView
+import android.graphics.Typeface
+import io.helpermic.companion.format.AnswerMarkdown
+import io.noties.markwon.Markwon
+import io.noties.markwon.ext.latex.JLatexMathPlugin
+import io.noties.markwon.inlineparser.MarkwonInlineParserPlugin
+import io.noties.markwon.ext.tables.TablePlugin
+import io.noties.markwon.ext.tasklist.TaskListPlugin
+import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
+import io.noties.markwon.linkify.LinkifyPlugin
+import androidx.compose.ui.viewinterop.AndroidView
 import io.helpermic.companion.core.RecordedAudio
 import android.os.Build
 import android.os.Bundle
@@ -709,7 +720,7 @@ private fun JobCard(job: VoiceJob, compact: Boolean = false) {
             if (job.answer.isNotBlank()) {
                 HorizontalDivider(color = Outline)
                 Eyebrow("ОТВЕТ")
-                SelectionContainer { Text(job.answer, color = Lime, fontSize = 14.sp, lineHeight = 22.sp, maxLines = if (compact) 5 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis) }
+                FormattedAnswer(job.answer, compact)
             }
             if (job.error.isNotBlank()) Text(job.error, color = Danger, fontSize = 13.sp, lineHeight = 20.sp)
             if (job.recognitionSource.isNotBlank()) Text(job.recognitionSource, color = Muted, fontSize = 11.sp)
@@ -717,6 +728,50 @@ private fun JobCard(job: VoiceJob, compact: Boolean = false) {
             if (!job.status.finished) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Lime, trackColor = Raised)
         }
     }
+}
+
+/**
+ * Render AI responses as offline native Markdown (including mathematical notation).
+ * Rich text lives in a TextView so tables and inline math can use their drawable spans.
+ * Keep raw response available in the existing copy action.
+ */
+@Composable
+private fun FormattedAnswer(markdown: String, compact: Boolean) {
+    val context = LocalContext.current
+    val markwon = remember(context) {
+        Markwon.builder(context)
+            .usePlugin(MarkwonInlineParserPlugin.create())
+            .usePlugin(JLatexMathPlugin.create(14f * context.resources.displayMetrics.scaledDensity,
+                JLatexMathPlugin.BuilderConfigure { builder ->
+                    builder.inlinesEnabled(true)
+                    builder.theme().textColor(android.graphics.Color.rgb(198, 245, 123))
+                }))
+            .usePlugin(TablePlugin.create(context))
+            .usePlugin(TaskListPlugin.create(context))
+            .usePlugin(StrikethroughPlugin.create())
+            .usePlugin(LinkifyPlugin.create())
+            .build()
+    }
+    val rendered = remember(markdown) { AnswerMarkdown.normalize(markdown) }
+    AndroidView(
+        modifier = Modifier.fillMaxWidth(),
+        factory = { activity ->
+            TextView(activity).apply {
+                setTextColor(android.graphics.Color.rgb(198, 245, 123))
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 14f)
+                setLineSpacing(3f * resources.displayMetrics.density, 1.12f)
+                setTextIsSelectable(true)
+                setPadding(0, 3, 0, 3)
+                typeface = Typeface.DEFAULT
+                maxLines = if (compact) 5 else Int.MAX_VALUE
+                ellipsize = if (compact) android.text.TextUtils.TruncateAt.END else null
+            }
+        },
+        update = { tv ->
+            tv.maxLines = if (compact) 5 else Int.MAX_VALUE
+            markwon.setMarkdown(tv, rendered)
+        }
+    )
 }
 
 @Composable

@@ -43,8 +43,10 @@ internal class OpenAiClient {
             put("max_tokens", 700)
             put("messages", JSONArray()
                 .put(JSONObject().put("role", "system").put("content",
-                    "Отвечай по-русски, понятно и кратко. Ответ будет показан на маленьком экране. " +
-                        "По возможности уложись в 1200 символов. Не используй Markdown-таблицы."))
+                    "Отвечай по-русски, ясно и кратко. Поддерживаются Markdown: заголовки, " +
+                        "жирный и курсив, списки, цитаты, ссылки, inline-код и блоки кода; " +
+                        "для математики используй LaTeX в $...$ или $...$. " +
+                        "По возможности укладывайся в 1200 символов: ответ также виден на маленьком экране M5Stick."))
                 .put(JSONObject().put("role", "user").put("content", text)))
         }
         val request = authorized(Request.Builder().url(ApiUrls.endpoint(settings.apiBaseUrl, "chat/completions")), settings.apiKey)

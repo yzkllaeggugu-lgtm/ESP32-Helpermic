@@ -1,4 +1,13 @@
-# HelperMic 0.4.2
+# HelperMic 0.5.5
+
+## Rich answer formatting (Android 0.5.5 + firmware 0.5.3)
+
+AI answers are preserved as Markdown and presented using Markwon on Android: headings, strong/emphasis, strikethrough, quotes, numbered/bulleted/task lists, links, code spans, fenced code blocks, tables, and offline-rendered LaTeX formulas. Common LaTeX notations `$..., `$...$`, `\\(...\\)`, and `\\[...\\]` are normalized for Markwon. Fonts, colors, and code blocks render on the phone without downloading assets. Embedded network images are not fetched. The original, unmodified answer is copied to clipboard using the existing button.
+
+On M5StickC Plus2 the formatting is intentionally compact: headings use blue text, code snippets use a dark strip and green text, math snippets use a separate green highlight, block quotes use muted text, lists and task checkboxes retain bullet markers; common LaTeX operators, Greek letters, simple fractions and roots are converted to Unicode or readable plain text. The 240x135 screen cannot typeset arbitrary two-dimensional LaTeX. The full response remains available on Android. Long answers wrap by UTF-8 code point without splitting Russian characters; scroll with M5 and B.
+
+The app's AI system prompt asks models to use concise Markdown and LaTeX and preserves the existing speech model, Bluetooth protocol, WDTT VPN path, and API settings. Install the Android APK over the previous release, and flash the firmware app BIN at **0x10000** with **erase-all off**. Full merged firmware BIN at 0x0000 clears stick preferences.
+
 
 ## Android 0.5.4: select system Android vs local AI vs cloud STT
 
