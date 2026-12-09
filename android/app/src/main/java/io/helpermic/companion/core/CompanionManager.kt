@@ -7,6 +7,7 @@ import android.os.SystemClock
 import io.helpermic.companion.BuildConfig
 import io.helpermic.companion.asr.ModelRepository
 import io.helpermic.companion.asr.OfflineRecognizer
+import io.helpermic.companion.asr.AndroidSpeechRecognizer
 import io.helpermic.companion.data.AppSettings
 import io.helpermic.companion.data.BondedStick
 import io.helpermic.companion.data.BridgeState
@@ -50,6 +51,7 @@ class CompanionManager private constructor(context: Context) {
     private val store = SettingsStore(app)
     private val modelRepository = ModelRepository(app)
     private val recognizer = OfflineRecognizer(app)
+    private val androidRecognizer = AndroidSpeechRecognizer(app)
     val diagnostics = DiagnosticStore(app)
     private val api = OpenAiClient()
     private val provisioner = DeviceProvisioner(app)
@@ -406,6 +408,21 @@ class CompanionManager private constructor(context: Context) {
     }
 
     private suspend fun recognize(id: String, config: AppSettings, wav: ByteArray, trace: (String, String) -> Unit): String {
+        if (config.recognitionMode == RecognitionMode.ANDROID) {
+            updateJob(id) { it.copy(recognitionSource = "Android · встроенный") }
+            trace("ANDROID_START", "Sending stick WAV as PCM to Android on-device STT")
+            try {
+                val answer = androidRecognizer.transcribe(wav) { stage -> trace("ANDROID", stage) }
+                trace("ANDROID_DONE", "textChars=${answer.length}")
+                return answer
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                trace("ANDROID_FAIL", "errorType=${e.javaClass.simpleName}")
+                throw IllegalStateException(
+                    "Встроенный Android-декодер не обработал WAV со стика: ${e.message}. Выбери Whisper в разделе «Голос».", e)
+            }
+        }
         if (config.recognitionMode == RecognitionMode.API) {
             updateJob(id) { it.copy(recognitionSource = "Speech API") }
             trace("STT_API", "Sending WAV to configured server")

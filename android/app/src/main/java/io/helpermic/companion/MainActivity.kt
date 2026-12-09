@@ -298,7 +298,11 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                MetricCard("РАСПОЗНАВАНИЕ", if (settings.recognitionMode == RecognitionMode.OFFLINE) "На телефоне" else "Через API", Icons.Rounded.Memory, Modifier.weight(1f), onSpeech)
+                MetricCard("РАСПОЗНАВАНИЕ", when (settings.recognitionMode) {
+                    RecognitionMode.ANDROID -> "Android"
+                    RecognitionMode.OFFLINE -> "Whisper"
+                    RecognitionMode.API -> "Через API"
+                }, Icons.Rounded.Memory, Modifier.weight(1f), onSpeech)
                 MetricCard("ОТВЕТ ИИ", if (settings.chatEnabled) "Включён" else "Только текст", Icons.Rounded.AutoAwesome, Modifier.weight(1f))
             }
         }
@@ -435,7 +439,6 @@ private fun SetupContent(settings: AppSettings, operation: String?, stick: Strin
 
 @Composable
 private fun SpeechScreen(settings: AppSettings, download: DownloadState, revision: Int, vm: HelperViewModel, onImport: (String) -> Unit) {
-    var advanced by rememberSaveable { mutableStateOf(false) }
     var mode by remember(settings.recognitionMode) { mutableStateOf(settings.recognitionMode) }
     var sttUrl by remember(settings.sttBaseUrl) { mutableStateOf(settings.sttBaseUrl) }
     var sttKey by remember(settings.sttApiKey) { mutableStateOf(settings.sttApiKey) }
@@ -444,10 +447,46 @@ private fun SpeechScreen(settings: AppSettings, download: DownloadState, revisio
         item {
             Eyebrow("СЛЫШИТ СТИК. ПОНИМАЕТ ТЕЛЕФОН.")
             Text("Речь становится\nтекстом.", style = MaterialTheme.typography.headlineLarge, modifier = Modifier.padding(top = 9.dp))
-            Text("Русский язык включён. Модель работает прямо на телефоне — сервер и GPU не нужны.", color = Muted,
+            Text("Русский язык. Выбирай встроенное Android SpeechRecognizer, локальную модель Whisper или STT API.", color = Muted,
                 fontSize = 14.sp, lineHeight = 21.sp, modifier = Modifier.padding(top = 13.dp))
         }
-        item { NoticeCard("Для шёпота держи микрофон стика ближе. Точность зависит от шума и громкости; начни с Whisper Base.", Icons.Rounded.GraphicEq, Lime) }
+        item {
+            SurfaceCard {
+                Text("Движок распознавания", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                Text("Микрофон телефона не используется: запись приходит со стика по Bluetooth или Wi-Fi.",
+                    fontSize = 12.sp, color = Muted, lineHeight = 18.sp)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(
+                        RecognitionMode.ANDROID to ("Системный Android" to "Встроенное распознавание с передачей PCM (Android 13+). Зависит от прошивки."),
+                        RecognitionMode.OFFLINE to ("Whisper · локальный AI" to "Скачанная модель работает на процессоре телефона без сети."),
+                        RecognitionMode.API to ("Облачный STT API" to "Запись отправляется на указанный сервер через сеть телефона и VPN.")
+                    ).forEach { (option, title) ->
+                        Row(Modifier.fillMaxWidth().clickable { mode = option },
+                            verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = mode == option, onClick = { mode = option })
+                            Column(Modifier.weight(1f).padding(start = 7.dp)) {
+                                Text(title.first, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(title.second, fontSize = 11.sp, color = Muted, lineHeight = 16.sp)
+                            }
+                        }
+                    }
+                }
+                if (mode == RecognitionMode.ANDROID) {
+                    Text("Некоторые системные движки игнорируют внешний PCM. При отказе появится ошибка — переключись на Whisper. Микрофон телефона не активируется.",
+                        fontSize = 12.sp, color = Warm, lineHeight = 17.sp)
+                }
+                if (mode == RecognitionMode.API) {
+                    Input("Адрес STT API", sttUrl, { sttUrl = it }, "https://speech.example/v1", keyboard = KeyboardType.Uri)
+                    Input("API-ключ STT", sttKey, { sttKey = it }, "Ключ сервера распознавания", secret = true)
+                    Input("Модель STT", sttModel, { sttModel = it }, "whisper-1")
+                }
+                Button(onClick = { vm.save(settings.copy(recognitionMode = mode, sttBaseUrl = sttUrl,
+                    sttApiKey = sttKey, sttModel = sttModel)) }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (settings.recognitionMode == mode) "Сохранить настройки" else "Выбрать движок")
+                }
+            }
+        }
+        item { NoticeCard("Для шёпота держи микрофон стика ближе. Точность зависит от шума и громкости.", Icons.Rounded.GraphicEq, Lime) }
         items(ModelRepository.catalog, key = { it.id }) { spec ->
             val installed = remember(spec.id, revision, download.active) { vm.models.isInstalled(spec.id) }
             val selected = settings.offlineModelId == spec.id
@@ -493,27 +532,7 @@ private fun SpeechScreen(settings: AppSettings, download: DownloadState, revisio
             }
         }
         item { Text("При первой загрузке оставь приложение открытым. Файл проверяется по размеру и SHA-256. После загрузки интернет для распознавания не нужен.", fontSize = 12.sp, color = Muted, lineHeight = 18.sp) }
-        item {
-            SurfaceCard {
-                Row(Modifier.fillMaxWidth().clickable { advanced = !advanced }, verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Dns, null, tint = Muted)
-                    Text("Свой сервер распознавания", Modifier.weight(1f).padding(start = 12.dp), fontWeight = FontWeight.SemiBold)
-                    Icon(if (advanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = Muted)
-                }
-                AnimatedVisibility(advanced) {
-                    Column(Modifier.padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Text("Дополнительный режим: OpenAI-совместимый STT API. При ошибке сервера используется скачанная локальная модель. Аудио отправляется только на указанный сервер.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
-                        ToggleRow("Распознавать через API", "Выключено — звук обрабатывается на телефоне", mode == RecognitionMode.API) { mode = if (it) RecognitionMode.API else RecognitionMode.OFFLINE }
-                        if (mode == RecognitionMode.API) {
-                            Input("Адрес STT API", sttUrl, { sttUrl = it }, "http://192.168.1.10:8000/v1", keyboard = KeyboardType.Uri)
-                            Input("API-ключ распознавания", sttKey, { sttKey = it }, "Необязательно для локального сервера", secret = true)
-                            Input("Модель распознавания", sttModel, { sttModel = it }, "whisper-1")
-                        }
-                        OutlinedButton(onClick = { vm.save(settings.copy(recognitionMode = mode, sttBaseUrl = sttUrl, sttApiKey = sttKey, sttModel = sttModel)) }, modifier = Modifier.fillMaxWidth()) { Text("Сохранить режим") }
-                    }
-                }
-            }
-        }
+
     }
 }
 

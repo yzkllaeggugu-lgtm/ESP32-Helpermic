@@ -1,6 +1,6 @@
 package io.helpermic.companion.data
 
-enum class RecognitionMode { OFFLINE, API }
+enum class RecognitionMode { OFFLINE, ANDROID, API }
 enum class LinkTransport { BLUETOOTH, WIFI }
 
 /** Values edited on the phone. API credentials are never sent to the stick. */

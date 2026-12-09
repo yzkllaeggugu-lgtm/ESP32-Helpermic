@@ -1,5 +1,16 @@
 # HelperMic 0.4.2
 
+## Android 0.5.4: select system Android vs local AI vs cloud STT
+
+Open the **Speech / Речь** tab to select your speech-to-text engine. Options:
+
+- **Android system on-device recognition** uses the OS `SpeechRecognizer` and passes raw 16-kHz mono PCM from the stick using Android 13+ `RecognizerIntent.EXTRA_AUDIO_SOURCE`. This does **not** capture the phone microphone, and the app does **not** request `RECORD_AUDIO`. The chosen system recognition service must support this audio source; some vendor services will reject the request. The app shows a clear error if that happens. Availability is not guaranteed on iQOO or any other Android vendor.
+- **Whisper local AI** uses the verified Tiny / Base / Small model already downloaded in HelperMic. Existing short-audio performance optimizations remain enabled.
+- **Cloud STT API** uploads audio to the user-provided OpenAI-compatible speech endpoint. If the cloud STT API fails and a local model is installed, existing Whisper fallback applies. Chat answers from OmniRoute remain separate from the speech-to-text engine and use Android's VPN routing as configured.
+
+To switch, select an engine and tap the confirmation button. No changes to the ESP32 Bluetooth firmware or WDTT are required. The selected engine persists across restarts. Android system ASR has a 20-second request deadline, and recognition status/errors appear in History → diagnostics. The app retains the incoming WAV for reproducible debugging.
+
+
 ## Android 0.5.3: faster Whisper encoder for short recordings
 
 Diagnosis from an actual 1.24-second recording: Bluetooth WAV transfer succeeded, the 59.7-MB Base model loaded in 0.46 seconds and Whisper was still within the encoder callback at 24 seconds. This does **not** prove a deadlock, since the user's trace ended before the existing 45-second native timeout. Whisper's default audio context evaluates up to 30 seconds even for very short inputs. This build sets `whisper_full_params.audio_ctx` to **768** for up to 12 seconds (~15-second encoder context), **1152** for 12-20 seconds and the full default for longer recordings. The upstream maintainer recommends avoiding contexts below 768 because they can degrade accuracy. The context value is shown in ASR diagnostics, and the previous 45-130-second native timeout is retained. The change should reduce CPU work, but performance and recognition quality must be verified on the user's actual Android device. The previously downloaded model is reused; firmware 0.5.2 is unchanged. For an even faster option, install/select **Whisper Tiny** in the app.
