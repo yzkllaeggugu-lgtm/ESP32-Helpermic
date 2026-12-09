@@ -238,7 +238,7 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 -----END CERTIFICATE-----
 )PEM";
 constexpr size_t RATE=16000, LIMIT=RATE*30, CHUNK=320, HEADROOM=1024;
-constexpr uint16_t BG=0x0841, MUTED=0x94B2, LINE=0x3186, BLUE=0x2DDA, RED=0xFA49;
+constexpr uint16_t BG=0x0841, MUTED=0x94B2, LINE=0x3186, UI_BLUE=0x2DDA, UI_RED=0xFA49;
 M5Canvas ui(&M5.Display);
 Preferences prefs;
 WebServer portal(80);
@@ -258,7 +258,7 @@ void header(){
   ui.fillSprite(BG);
   ui.setFont(&fonts::Font0);ui.setTextSize(1);
   ui.setTextWrap(false,false);ui.setTextColor(MUTED);
-  ui.setCursor(10,8);ui.print("HELPERMIC 0.3");
+  ui.setCursor(10,8);ui.print("HELPERMIC 0.3.1");
   ui.setCursor(122,8);
   ui.setTextColor(WiFi.status()==WL_CONNECTED?0x65CA:MUTED);
   ui.print(WiFi.status()==WL_CONNECTED?"WiFi OK":"WiFi --");
@@ -273,13 +273,13 @@ void footer(const char* label){
 void draw(){
   header();
   if(configuring){
-    ui.setTextColor(BLUE);ui.setCursor(10,31);ui.print("PHONE SETUP");
+    ui.setTextColor(UI_BLUE);ui.setCursor(10,31);ui.print("PHONE SETUP");
     ui.setTextColor(TFT_WHITE);ui.setCursor(10,47);ui.print("WiFi: HelperMic-Setup");
     ui.setCursor(10,61);ui.print("Password: "+apPassword);
     ui.setCursor(10,79);ui.setTextSize(2);ui.print("192.168.4.1");
     footer("Open address in browser");
   } else if(resultPage){
-    ui.setTextColor(BLUE);ui.setCursor(10,29);ui.print(title);
+    ui.setTextColor(UI_BLUE);ui.setCursor(10,29);ui.print(title);
     ui.setTextColor(MUTED);ui.setCursor(184,29);
     ui.printf("%u/%u",unsigned(topLine+1),unsigned(lines.size()));
     ui.setFont(&fonts::efontCN_12);ui.setTextSize(1);ui.setTextColor(TFT_WHITE);
@@ -288,14 +288,14 @@ void draw(){
     }
     footer("M5 up / hold REC   B down");
   } else {
-    uint16_t accent=recording?RED:BLUE;
+    uint16_t accent=recording?UI_RED:UI_BLUE;
     ui.fillCircle(15,35,4,accent);ui.setTextColor(TFT_WHITE);
     ui.setCursor(25,31);ui.print(title);
     if(busy){
       ui.setCursor(10,49);ui.print(message);
       for(int i=0;i<5;++i){
         int h=6+int(20*(0.5f+0.5f*sinf(i*0.9f+millis()*0.008f)));
-        ui.fillRoundRect(87+i*14,81-h/2,7,h,3,BLUE);
+        ui.fillRoundRect(87+i*14,81-h/2,7,h,3,UI_BLUE);
       }
       footer("Please wait");
     } else {
@@ -354,21 +354,32 @@ bool oneLine(const String& s){return s.indexOf('\r')<0&&s.indexOf('\n')<0;}
 void loadConfig(){
   ssid=prefs.getString("ssid","");password=prefs.getString("pass","");
   base=prefs.getString("base","https://api.openai.com/v1");
-  key=prefs.getString("key","");stt=prefs.getString("stt","gpt-transcribe");
+  key=prefs.getString("key","");stt=prefs.getString("stt","gpt-4o-mini-transcribe");
   chatModel=prefs.getString("chat","gpt-4o-mini");answerAI=prefs.getBool("ai",false);
   extraCA=prefs.getString("ca","");
 }
 String configPage(){
-  String h=R"HTML(<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HelperMic</title><style>body{background:#10141c;color:#eef3fb;font:16px system-ui;margin:0 auto;padding:24px;max-width:440px}label{display:block;color:#aab8cf;margin-top:16px}input,select,textarea,button{box-sizing:border-box;width:100%;padding:12px;margin-top:6px;border-radius:10px;border:1px solid #354354;background:#1a2331;color:white;font:inherit}button{background:#287bde;border:0;margin-top:24px}small{color:#aab8cf}</style><h1>HelperMic</h1><p>Настройка Wi-Fi и распознавания речи</p><form method="post" action="/save">)HTML";
-  h+="<label>Название точки доступа (2.4 ГГц)<input name='s' maxlength='32' required value='"+escapeHtml(ssid)+"'></label>";
-  h+="<label>Пароль Wi-Fi<input name='p' type='password' maxlength='63' placeholder='Пусто: оставить прежний для той же сети'></label>";
-  h+="<label>API URL (HTTPS, с /v1)<input name='b' required value='"+escapeHtml(base)+"'></label>";
-  h+="<label>API ключ<input name='k' type='password' placeholder='Пусто: оставить прежний'></label>";
-  h+="<label>Модель распознавания<input name='t' required value='"+escapeHtml(stt)+"'></label>";
-  h+="<label>Режим<select name='ai'><option value='0'"+String(answerAI?"":" selected")+">Распознавание речи</option><option value='1'"+String(answerAI?" selected":"")+">Распознавание и ответ ИИ</option></select></label>";
-  h+="<label>Модель ответа<input name='m' value='"+escapeHtml(chatModel)+"'></label>";
-  h+="<label>Дополнительный корневой CA (PEM, необязательно)<textarea name='ca' rows='3'>"+escapeHtml(extraCA)+"</textarea></label>";
-  h+="<button>Сохранить и перезапустить</button></form><p><small>После сохранения включи точку доступа телефона. Стик подключится сам. Голос отправляется на указанный API.</small></p></html>";
+  String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HelperMic Setup</title><style>
+  *{box-sizing:border-box}body{background:#0b1019;color:#eef3fb;font:16px system-ui,sans-serif;margin:0 auto;padding:24px;max-width:480px}
+  .brand{font-size:12px;letter-spacing:3px;color:#75b9ff;margin-bottom:22px}.counter{font-size:13px;color:#aab8cf;margin:16px 0 8px}.progress{display:flex;gap:6px;margin-bottom:24px}.progress i{height:4px;background:#293448;border-radius:4px;flex:1}.progress i.on{background:#5ca7ff}
+  section{background:#151d2a;border:1px solid #293448;border-radius:18px;padding:20px}section[hidden],button[hidden]{display:none}h1{font-size:25px;margin:0 0 8px}p,small{color:#aab8cf;line-height:1.5}label{display:block;color:#b9c9dd;margin-top:18px;font-size:14px}
+  input,select,textarea,button{width:100%;padding:13px;margin-top:7px;border-radius:10px;border:1px solid #354354;background:#101722;color:#eef3fb;font:inherit}input:focus,textarea:focus{outline:2px solid #5ca7ff}button{background:#287bde;border:0;font-weight:650;cursor:pointer}.nav{display:flex;gap:10px;margin-top:18px}.back{background:#202b3b}details{margin-top:20px;color:#aab8cf;font-size:13px}summary{cursor:pointer}small{display:block;margin-top:8px}.check{display:flex;align-items:center;gap:10px}.check input{width:auto;margin:0}
+  </style></head><body><div class="brand">HELPERMIC / SETUP</div><div class="counter" id="counter">Шаг 1 из 3</div><div class="progress"><i class="on"></i><i></i><i></i></div><form id="form" method="post" action="/save" novalidate><section><h1>Подключение API</h1><p>Куда отправлять голосовые записи?</p>)HTML";
+  h+="<label>API-ключ<input name='k' type='password' maxlength='512' autocomplete='off'"+String(key.length()?"":" required")+" placeholder='"+String(key.length()?"Сохранён; пусто — оставить":"Введите API-ключ")+"'></label>";
+  h+="<label>IP-адрес или URL API<input name='b' maxlength='250' required autocapitalize='none' spellcheck='false' value='"+escapeHtml(base)+"'></label><small>Например, https://api.openai.com/v1 или https://192.168.1.10:8443/v1. Адрес без /v1 дополнится автоматически.</small>";
+  h+="<details><summary>Дополнительные настройки HTTPS</summary><label>Корневой сертификат (PEM)<textarea name='ca' rows='4' maxlength='12000'>"+escapeHtml(extraCA)+"</textarea></label><small>Для собственного сервера с частным CA. Сертификат должен соответствовать адресу сервера.</small></details>";
+  h+=R"HTML(</section><section hidden><h1>Модель API</h1><p>Укажи название модели распознавания речи.</p>)HTML";
+  h+="<label>Модель распознавания<input name='t' maxlength='100' required autocapitalize='none' spellcheck='false' value='"+escapeHtml(stt)+"'></label><small>Например: whisper-1 или gpt-4o-mini-transcribe, если провайдер их поддерживает.</small>";
+  h+="<details><summary>Ответы нейросети (необязательно)</summary><label>Режим<select name='ai' id='ai'><option value='0'"+String(answerAI?"":" selected")+">Только распознавание</option><option value='1'"+String(answerAI?" selected":"")+">Распознавание + ответ ИИ</option></select></label><label>Модель ответов<input name='m' maxlength='100' value='"+escapeHtml(chatModel)+"'></label><small>Для ответов используется тот же API-адрес и ключ.</small></details>";
+  h+=R"HTML(</section><section hidden><h1>Точка доступа</h1><p>Введи данные раздачи интернета на телефоне. Используй диапазон 2,4 ГГц.</p>)HTML";
+  h+="<label>Название Wi-Fi (SSID)<input name='s' maxlength='32' required value='"+escapeHtml(ssid)+"'></label>";
+  h+="<label>Пароль точки доступа<input name='p' type='password' maxlength='63' autocomplete='new-password' placeholder='Пусто: прежний пароль для той же сети'></label>";
+  h+=R"HTML(<small>После сохранения включи точку доступа телефона, стик подключится автоматически.</small></section><div class="nav"><button type="button" class="back" id="back" hidden>Назад</button><button type="button" id="next">Далее</button><button type="submit" id="save" hidden>Сохранить</button></div></form><script>
+  const f=document.getElementById('form'),pages=[...f.querySelectorAll('section')],bars=[...document.querySelectorAll('.progress i')],back=document.getElementById('back'),next=document.getElementById('next'),save=document.getElementById('save');let step=0;
+  function show(n){step=n;pages.forEach((p,i)=>p.hidden=i!==n);bars.forEach((b,i)=>b.classList.toggle('on',i<=n));document.getElementById('counter').textContent='Шаг '+(n+1)+' из 3';back.hidden=n===0;next.hidden=n===2;save.hidden=n!==2;window.scrollTo(0,0)}
+  function valid(n){for(const x of pages[n].querySelectorAll('input,select,textarea')){if(!x.checkValidity()){if(x.closest('details'))x.closest('details').open=true;show(n);x.reportValidity();return false}}return true}
+  back.onclick=()=>show(step-1);next.onclick=()=>{if(valid(step))show(step+1)};f.onsubmit=e=>{if(step<2){e.preventDefault();if(valid(step))show(step+1);return}for(let n=0;n<3;n++)if(!valid(n)){e.preventDefault();return}};
+  </script></body></html>)HTML";
   return h;
 }
 void startPortal(){
@@ -380,7 +391,11 @@ void startPortal(){
   portal.on("/save",HTTP_POST,[]{
     String s=portal.arg("s"),p=portal.arg("p"),b=portal.arg("b"),k=portal.arg("k"),t=portal.arg("t"),m=portal.arg("m"),ca=portal.arg("ca");
     b.trim();t.trim();m.trim();k.trim();
+    if(b.indexOf("://")<0&&b.length())b="https://"+b;
     while(b.endsWith("/"))b.remove(b.length()-1);
+    if(b.endsWith("/audio/transcriptions"))b.remove(b.length()-String("/audio/transcriptions").length());
+    int hostEnd=b.indexOf('/',8);
+    if(hostEnd<0&&b.startsWith("https://"))b+="/v1";
     if(!k.length())k=key;if(!p.length()&&s==ssid)p=password;
     bool ai=portal.arg("ai")=="1";
     if(!s.length()||s.length()>32||p.length()>63||(p.length()&&p.length()<8)||!b.startsWith("https://")||b.length()>250||b.indexOf('@')>=0||!oneLine(b)||!k.length()||k.length()>512||!oneLine(k)||!t.length()||t.length()>100||!oneLine(t)||(ai&&!m.length())||m.length()>100||!oneLine(m)||ca.length()>12000){
