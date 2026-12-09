@@ -74,7 +74,13 @@ class OfflineRecognizer(context: Context) : AutoCloseable {
                         }
                     }, "helpermic-asr-monitor").apply { isDaemon = true }
                     monitor.start()
-                    onStage("Native inference started threads=$threads")
+                    val durationSec = (samples.size + 15_999) / 16_000
+                    val audioContext = when {
+                        durationSec <= 12 -> 768
+                        durationSec <= 20 -> 1152
+                        else -> 1500
+                    }
+                    onStage("Native inference started threads=$threads audioContext=$audioContext")
                     val result = try {
                         NativeWhisper.transcribe(nativeHandle, samples, threads, cancelled, nativeStage).trim()
                     } finally {

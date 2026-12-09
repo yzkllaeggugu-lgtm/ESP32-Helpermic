@@ -1,5 +1,10 @@
 # HelperMic 0.4.2
 
+## Android 0.5.3: faster Whisper encoder for short recordings
+
+Diagnosis from an actual 1.24-second recording: Bluetooth WAV transfer succeeded, the 59.7-MB Base model loaded in 0.46 seconds and Whisper was still within the encoder callback at 24 seconds. This does **not** prove a deadlock, since the user's trace ended before the existing 45-second native timeout. Whisper's default audio context evaluates up to 30 seconds even for very short inputs. This build sets `whisper_full_params.audio_ctx` to **768** for up to 12 seconds (~15-second encoder context), **1152** for 12-20 seconds and the full default for longer recordings. The upstream maintainer recommends avoiding contexts below 768 because they can degrade accuracy. The context value is shown in ASR diagnostics, and the previous 45-130-second native timeout is retained. The change should reduce CPU work, but performance and recognition quality must be verified on the user's actual Android device. The previously downloaded model is reused; firmware 0.5.2 is unchanged. For an even faster option, install/select **Whisper Tiny** in the app.
+
+
 ## Android 0.5.2: native Whisper decode diagnosis and bounds
 
 The previous ASR diagnostics proved a 1.40-second WAV arrived over Bluetooth, the Base model loaded in ~0.45 seconds and then the native whisper_full() call never returned in the observation window. This release adds native stage information, four-second liveness messages, a cooperative native deadline (~45 to 130 seconds depending on audio length), less thread contention (2 threads), bounded token generation for short commands and disables expensive temperature retries. The Android screen no longer relies solely on the 270-second coroutine timeout. The native abort callback must be reached for the deadline to interrupt an inference, so a GGML hard deadlock could still hang. Keep the 0.5.2 ESP32 firmware: only the Android APK needs an update. WAV files and diagnostic logs continue to be saved in the History tab.

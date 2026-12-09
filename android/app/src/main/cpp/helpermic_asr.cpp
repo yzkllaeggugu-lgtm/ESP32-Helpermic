@@ -158,6 +158,13 @@ Java_io_helpermic_companion_asr_NativeWhisper_transcribe(
             params.suppress_nst = true;
             params.greedy.best_of = 1;
             params.single_segment = length <= WHISPER_SAMPLE_RATE * 12;
+            // The default 1500-frame encoder context evaluates 30 seconds,
+            // even when the recording is only 1 second long. On Android this
+            // can dominate inference for tiny clips. Upstream whisper.cpp
+            // recommends not going below 768 for reliable recognition.
+            // 768 -> approx. 15 s, 1152 -> approx. 23 s.
+            params.audio_ctx = length <= WHISPER_SAMPLE_RATE * 12 ? 768 :
+                               length <= WHISPER_SAMPLE_RATE * 20 ? 1152 : 0;
             // whisper.cpp's defaults allow unlimited tokens and multiple temperature
             // fallback decodes. Both can take extremely long on short/noisy audio.
             // Limit a 1.4 s command to 32 tokens; preserve up to 166 tokens at 30 s.
