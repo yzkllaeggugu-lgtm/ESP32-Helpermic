@@ -30,7 +30,7 @@ jobs:
         run: python scripts/package_firmware.py
       - uses: actions/upload-artifact@v4
         with:
-          name: HelperMic-0.5.0-firmware
+          name: HelperMic-0.5.1-firmware
           if-no-files-found: error
           path: dist/firmware/
   android:

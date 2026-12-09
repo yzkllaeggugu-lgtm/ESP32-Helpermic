@@ -1,5 +1,12 @@
 # HelperMic 0.4.2
 
+## Bluetooth startup fix (firmware 0.5.1)
+
+Bluetooth discovery is deferred until the SPP server reports ready; transient scan-mode failures are retried without tearing down the controller. On-device BT errors now identify the failing stage (such as SCAN MODE, SPP START, or PAIR AUTH). The old 0x0103 display could also mean a generic authentication failure, so this diagnostic is important. A new 0xA0xx pairing code reports the real Classic Bluetooth auth status in its low byte; remove an existing Android Bluetooth bond and pair again when that appears. Pairing is confirmed by comparing the six digits on both devices, pressing M5 on the stick. The Android companion app remains version 0.5.0 and does not need updating.
+
+Firmware update: flash HelperMic-0.5.1.bin at 0x10000 with erase-all OFF. Full image flashes at 0x0000 and resets the stored settings.
+
+
 ## Wi-Fi scanner and on-device hotspot selection (0.5.0)
 
 1. Set the phone hotspot to 2.4 GHz. Configure it with the fixed password requested for this custom build. The password is compiled into the firmware and is publicly visible in the repository; do not use it as an account password or share the hotspot with untrusted users.

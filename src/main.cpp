@@ -245,7 +245,7 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.5.0";
+constexpr char VERSION[] = "0.5.1";
 // Requested fixed phone-hotspot password. Public in repo and firmware.
 constexpr char HOTSPOT_PASSWORD[] = "987456654123";
 constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 320, HEADROOM = 1024;
@@ -445,8 +445,12 @@ void draw() {
     ui.setTextColor(UI_BLUE); ui.setCursor(10, 31); ui.print("BLUETOOTH SETUP");
     ui.setTextColor(TFT_WHITE); ui.setCursor(10, 49); ui.print(bluetoothName);
     ui.setTextColor(MUTED); ui.setCursor(10, 65); ui.print("Pair in phone Bluetooth settings");
-    ui.setCursor(10, 83); ui.print(bluetoothError.isEmpty() ? "Then connect in HelperMic app" : bluetoothError.substring(0, 35));
-    if (bt.error) { ui.setCursor(10, 101); ui.printf("BT status: 0x%04X", unsigned(bt.error)); }
+    ui.setCursor(10, 83);
+    ui.print(bluetoothError.isEmpty() ? (bt.serverReady ? (bt.discoverableReady ? "VISIBLE / PAIR FROM PHONE" : "Starting discovery...") : "Starting SPP service...") : bluetoothError.substring(0, 35));
+    if (bt.error) {
+      ui.setCursor(10, 101);
+      ui.printf("BT 0x%04X %s", unsigned(bt.error), bt.errorStep);
+    }
     footer("Short B: WiFi setup");
   } else if (configuring) {
     ui.setTextColor(UI_BLUE); ui.setCursor(10, 31); ui.print("CONNECT IN HELPERMIC APP");
@@ -501,7 +505,7 @@ void draw() {
       ui.setCursor(10, 68); ui.print("Audio from stick / AI on phone");
       ui.setCursor(10, 86); ui.print(bt.authenticated ? "Local Bluetooth link connected" : "Enable link in HelperMic app");
       ui.setCursor(10, 101);
-      if (bt.error) ui.printf("BT status: 0x%04X", unsigned(bt.error));
+      if (bt.error) ui.printf("BT 0x%04X %s", unsigned(bt.error), bt.errorStep);
       else if (!bluetoothError.isEmpty()) ui.print(bluetoothError.substring(0, 35));
       footer("Hold M5: REC   Hold B: WiFi");
     } else {

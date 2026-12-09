@@ -18,6 +18,8 @@ class BluetoothLink {
     bool pairing = false, confirmation = false;
     uint32_t generation = 0, number = 0, connectedAt = 0;
     int32_t error = 0;
+    const char *errorStep = "";  // A static label, safe to copy between tasks.
+    bool discoverableReady = false;
   };
 
   bool begin(const char *name);
@@ -42,7 +44,7 @@ class BluetoothLink {
   void onGap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param);
   void onSpp(esp_spp_cb_event_t event, esp_spp_cb_param_t *param);
   bool sameConnection(uint32_t generation) const;
-  void fail(int32_t error);
+  void fail(int32_t error, const char *step);
 
   mutable portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
   SessionGuard session_;
@@ -54,6 +56,10 @@ class BluetoothLink {
   bool enabled_ = false, initialized_ = false, serverReady_ = false, startPending_ = false;
   bool uninitialized_ = false, pairing_ = false, confirmation_ = false, closePending_ = false;
   bool congested_ = false, txPending_ = false, txOk_ = false;
+  bool scanPending_ = false, discoverableReady_ = false;
+  uint32_t scanNextAt_ = 0;
+  uint8_t scanRetries_ = 0;
+  const char *errorStep_ = "";
   size_t txExpected_ = 0;
   int32_t error_ = 0;
 };

@@ -9,9 +9,10 @@ namespace helpermicbt {
 
 BluetoothLink *BluetoothLink::instance_ = nullptr;
 
-void BluetoothLink::fail(int32_t error) {
+void BluetoothLink::fail(int32_t error, const char *step) {
   portENTER_CRITICAL(&mux_);
   error_ = error;
+  errorStep_ = step;
   portEXIT_CRITICAL(&mux_);
 }
 
@@ -19,32 +20,44 @@ bool BluetoothLink::begin(const char *name) {
   if (snapshot().enabled) return true;
   instance_ = this;
   if (!rx_) rx_ = static_cast<uint8_t *>(heap_caps_malloc(RxCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-  if (!rx_) { fail(ESP_ERR_NO_MEM); return false; }
+  if (!rx_) { fail(ESP_ERR_NO_MEM, "BT RX MEMORY"); return false; }
   esp_err_t result = ESP_OK;
+  const char *step = "CTRL INIT";
   if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
     esp_bt_controller_config_t config = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     config.mode = ESP_BT_MODE_CLASSIC_BT;
     result = esp_bt_controller_init(&config);
   }
-  if (result == ESP_OK && esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_INITED)
+  if (result == ESP_OK && esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_INITED) {
+    step = "CTRL ENABLE";
     result = esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);
-  if (result == ESP_OK && esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED)
-    result = esp_bluedroid_init();
-  if (result == ESP_OK && esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_INITIALIZED)
-    result = esp_bluedroid_enable();
-  if (result == ESP_OK) result = esp_bt_gap_register_callback(gapCallback);
-  if (result == ESP_OK) result = esp_spp_register_callback(sppCallback);
-  if (result == ESP_OK) result = esp_bt_dev_set_device_name(name);
+  }
+  if (result == ESP_OK && esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED) {
+    step = "CTRL STATE"; result = ESP_ERR_INVALID_STATE;
+  }
+  if (result == ESP_OK && esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED) {
+    step = "BD INIT"; result = esp_bluedroid_init();
+  }
+  if (result == ESP_OK && esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_INITIALIZED) {
+    step = "BD ENABLE"; result = esp_bluedroid_enable();
+  }
+  if (result == ESP_OK && esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_ENABLED) {
+    step = "BD STATE"; result = ESP_ERR_INVALID_STATE;
+  }
+  if (result == ESP_OK) { step = "GAP CALLBACK"; result = esp_bt_gap_register_callback(gapCallback); }
+  if (result == ESP_OK) { step = "SPP CALLBACK"; result = esp_spp_register_callback(sppCallback); }
+  if (result == ESP_OK) { step = "DEVICE NAME"; result = esp_bt_dev_set_device_name(name); }
   esp_bt_io_cap_t capability = ESP_BT_IO_CAP_IO;  // DisplayYesNo, six-digit comparison.
-  if (result == ESP_OK) result = esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &capability, sizeof(capability));
-  if (result != ESP_OK) { fail(result); end(); return false; }
+  if (result == ESP_OK) { step = "SSP SECURITY"; result = esp_bt_gap_set_security_param(ESP_BT_SP_IOCAP_MODE, &capability, sizeof(capability)); }
+  if (result != ESP_OK) { fail(result, step); end(); return false; }
   portENTER_CRITICAL(&mux_);
   enabled_ = true; initialized_ = false; uninitialized_ = false;
   serverReady_ = startPending_ = pairing_ = confirmation_ = closePending_ = false;
-  rxRead_ = rxWrite_ = rxCount_ = 0; error_ = 0;
+  scanPending_ = discoverableReady_ = false; scanNextAt_ = 0; scanRetries_ = 0;
+  rxRead_ = rxWrite_ = rxCount_ = 0; error_ = 0; errorStep_ = "";
   portEXIT_CRITICAL(&mux_);
   result = esp_spp_init(ESP_SPP_MODE_CB);
-  if (result != ESP_OK) { fail(result); end(); return false; }
+  if (result != ESP_OK) { fail(result, "SPP INIT"); end(); return false; }
   return true;
 }
 
@@ -54,6 +67,7 @@ void BluetoothLink::end() {
   disconnect(previous.generation);
   portENTER_CRITICAL(&mux_);
   enabled_ = pairing_ = confirmation_ = serverReady_ = startPending_ = false;
+  scanPending_ = discoverableReady_ = false;
   const bool hadSpp = initialized_ || previous.enabled;
   portEXIT_CRITICAL(&mux_);
   if (hadSpp && esp_spp_deinit() == ESP_OK) {
@@ -84,6 +98,7 @@ BluetoothLink::Snapshot BluetoothLink::snapshot() const {
   state.generation = session_.generation(); state.authenticated = session_.ready(state.generation);
   state.pairing = pairing_; state.confirmation = confirmation_; state.number = number_;
   state.connectedAt = connectedAt_; state.error = error_;
+  state.errorStep = errorStep_; state.discoverableReady = discoverableReady_;
   portEXIT_CRITICAL(&mux_);
   return state;
 }
@@ -92,14 +107,10 @@ void BluetoothLink::setPairing(bool enabled) {
   if (!enabled) confirm(false);
   portENTER_CRITICAL(&mux_);
   pairing_ = enabled && enabled_;
-  const bool active = enabled_;
-  const bool discoverable = pairing_;
+  // Do NOT touch GAP scan mode while SPP is still initializing. It may return
+  // ESP_ERR_INVALID_STATE (0x103). Apply the desired mode only after SPP_START.
+  if (enabled_) { scanPending_ = true; scanNextAt_ = 0; scanRetries_ = 0; }
   portEXIT_CRITICAL(&mux_);
-  if (active) {
-    const esp_err_t result = esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,
-        discoverable ? ESP_BT_GENERAL_DISCOVERABLE : ESP_BT_NON_DISCOVERABLE);
-    if (result != ESP_OK) fail(result);
-  }
 }
 
 void BluetoothLink::confirm(bool accept) {
@@ -112,15 +123,19 @@ void BluetoothLink::confirm(bool accept) {
   portEXIT_CRITICAL(&mux_);
   if (pending) {
     const esp_err_t result = esp_bt_gap_ssp_confirm_reply(address, permit);
-    if (result != ESP_OK) fail(result);
+    if (result != ESP_OK) fail(result, "SSP CONFIRM");
   }
 }
 
 void BluetoothLink::service() {
+  const uint32_t now = millis();
   portENTER_CRITICAL(&mux_);
   const bool start = enabled_ && startPending_;
   startPending_ = false;
-  const bool expired = confirmation_ && millis() - confirmAt_ >= 30000;
+  const bool scan = enabled_ && serverReady_ && scanPending_ && int32_t(now - scanNextAt_) >= 0;
+  const bool discoverable = pairing_;
+  if (scan) scanPending_ = false;
+  const bool expired = confirmation_ && now - confirmAt_ >= 30000;
   const bool close = closePending_;
   closePending_ = false;
   const uint32_t generation = session_.generation();
@@ -130,7 +145,26 @@ void BluetoothLink::service() {
   if (start) {
     const esp_err_t result = esp_spp_start_srv(ESP_SPP_SEC_AUTHENTICATE | ESP_SPP_SEC_ENCRYPT,
         ESP_SPP_ROLE_SLAVE, 0, "HelperMic");
-    if (result != ESP_OK) fail(result);
+    if (result != ESP_OK) fail(result, "SPP START");
+  }
+  if (scan) {
+    const esp_err_t result = esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,
+        discoverable ? ESP_BT_GENERAL_DISCOVERABLE : ESP_BT_NON_DISCOVERABLE);
+    if (result != ESP_OK) {
+      fail(result, "SCAN MODE");
+      portENTER_CRITICAL(&mux_);
+      // In case the BT host becomes ready shortly after SPP_START, retry this
+      // *mode change* without tearing down the entire Bluetooth controller.
+      if (enabled_ && serverReady_ && scanRetries_ < 6) {
+        ++scanRetries_; scanPending_ = true; scanNextAt_ = now + 500;
+      }
+      portEXIT_CRITICAL(&mux_);
+    } else {
+      portENTER_CRITICAL(&mux_);
+      discoverableReady_ = true; scanRetries_ = 0;
+      if (strcmp(errorStep_, "SCAN MODE") == 0) { error_ = 0; errorStep_ = ""; }
+      portEXIT_CRITICAL(&mux_);
+    }
   }
 }
 
@@ -186,7 +220,7 @@ bool BluetoothLink::write(uint32_t generation, const uint8_t *data, size_t count
     txPending_ = true; txOk_ = false; txExpected_ = length;
     portEXIT_CRITICAL(&mux_);
     const esp_err_t result = esp_spp_write(handle, int(length), tx_);
-    if (result != ESP_OK) { fail(result); disconnect(generation); return false; }
+    if (result != ESP_OK) { fail(result, "SPP WRITE"); disconnect(generation); return false; }
     const uint32_t chunkStarted = millis();
     bool done = false;
     while (sameConnection(generation)) {
@@ -248,9 +282,17 @@ void BluetoothLink::onGap(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *pa
     esp_bt_gap_pin_reply(param->pin_req.bda, false, 0, pin);  // No legacy 1234 fallback.
   } else if (event == ESP_BT_GAP_KEY_REQ_EVT) {
     esp_bt_gap_ssp_passkey_reply(param->key_req.bda, false, 0);
-  } else if (event == ESP_BT_GAP_AUTH_CMPL_EVT && param->auth_cmpl.stat != ESP_BT_STATUS_SUCCESS) {
+  } else if (event == ESP_BT_GAP_AUTH_CMPL_EVT) {
     portENTER_CRITICAL(&mux_);
-    confirmation_ = false; error_ = ESP_ERR_INVALID_STATE;
+    confirmation_ = false;
+    if (param->auth_cmpl.stat != ESP_BT_STATUS_SUCCESS) {
+      // 0xA000..0xA0FF are app diagnostics: low byte is *real* BT auth status.
+      // Previously every failed pairing was misleadingly displayed as 0x0103.
+      error_ = 0xA000 | uint8_t(param->auth_cmpl.stat);
+      errorStep_ = "PAIR AUTH";
+    } else if (strcmp(errorStep_, "PAIR AUTH") == 0) {
+      error_ = 0; errorStep_ = "";
+    }
     portEXIT_CRITICAL(&mux_);
   }
 }
@@ -262,19 +304,22 @@ void BluetoothLink::onSpp(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
     case ESP_SPP_INIT_EVT:
       initialized_ = param->init.status == ESP_SPP_SUCCESS;
       startPending_ = initialized_ && enabled_;
-      if (!initialized_) error_ = ESP_FAIL;
+      if (!initialized_) { error_ = ESP_FAIL; errorStep_ = "SPP INIT CB"; }
       break;
     case ESP_SPP_UNINIT_EVT: uninitialized_ = true; initialized_ = false; serverReady_ = false; break;
     case ESP_SPP_START_EVT:
       serverReady_ = enabled_ && param->start.status == ESP_SPP_SUCCESS;
-      if (!serverReady_) error_ = ESP_FAIL;
+      if (serverReady_) {
+        // Only now is the SPP server ready to be advertised.
+        scanPending_ = true; scanNextAt_ = 0; scanRetries_ = 0;
+      } else { error_ = ESP_FAIL; errorStep_ = "SPP START CB"; }
       break;
     case ESP_SPP_SRV_OPEN_EVT:
-      if (param->srv_open.status != ESP_SPP_SUCCESS) { error_ = ESP_FAIL; break; }
+      if (param->srv_open.status != ESP_SPP_SUCCESS) { error_ = ESP_FAIL; errorStep_ = "SPP OPEN"; break; }
       if (!enabled_ || handle_) { reject = param->srv_open.handle; break; }
       handle_ = param->srv_open.handle; session_.open(); connectedAt_ = millis();
       rxRead_ = rxWrite_ = rxCount_ = 0;
-      congested_ = txPending_ = txOk_ = closePending_ = false; error_ = 0;
+      congested_ = txPending_ = txOk_ = closePending_ = false; error_ = 0; errorStep_ = "";
       break;
     case ESP_SPP_CLOSE_EVT:
       if (param->close.handle == handle_) {
@@ -295,7 +340,7 @@ void BluetoothLink::onSpp(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
     case ESP_SPP_DATA_IND_EVT:
       if (param->data_ind.handle != handle_ || !enabled_ || closePending_) break;
       if (param->data_ind.status != ESP_SPP_SUCCESS || param->data_ind.len > RxCapacity - rxCount_) {
-        error_ = ESP_ERR_NO_MEM; closePending_ = true; break;
+        error_ = ESP_ERR_NO_MEM; errorStep_ = "RX OVERFLOW"; closePending_ = true; break;
       }
       {
         const size_t count = param->data_ind.len;
