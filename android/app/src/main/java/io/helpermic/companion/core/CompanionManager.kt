@@ -7,8 +7,10 @@ import io.helpermic.companion.BuildConfig
 import io.helpermic.companion.asr.ModelRepository
 import io.helpermic.companion.asr.OfflineRecognizer
 import io.helpermic.companion.data.AppSettings
+import io.helpermic.companion.data.BondedStick
 import io.helpermic.companion.data.BridgeState
 import io.helpermic.companion.data.JobStatus
+import io.helpermic.companion.data.LinkTransport
 import io.helpermic.companion.data.RecognitionMode
 import io.helpermic.companion.data.SettingsStore
 import io.helpermic.companion.data.StickInfo
@@ -17,6 +19,7 @@ import io.helpermic.companion.net.ApiUrls
 import io.helpermic.companion.net.BridgeHttpServer
 import io.helpermic.companion.net.DeviceProvisioner
 import io.helpermic.companion.net.OpenAiClient
+import io.helpermic.companion.net.bluetooth.BluetoothRfcommLink
 import io.helpermic.companion.service.CompanionService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -55,6 +58,8 @@ class CompanionManager private constructor(context: Context) {
     private val inbox = ArrayDeque<String>()
     private var activeWorker: Job? = null
     private var server: BridgeHttpServer? = null
+    private var bluetooth: BluetoothRfcommLink? = null
+    private var linkEpoch = 0L
     private val _settings = MutableStateFlow(store.initial)
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
     private val _bridge = MutableStateFlow(BridgeState(error = store.loadError))
@@ -62,8 +67,14 @@ class CompanionManager private constructor(context: Context) {
 
     suspend fun saveSettings(value: AppSettings) = withContext(Dispatchers.IO) {
         settingsMutex.withLock {
-            val cleaned = cleanSettings(value).copy(paired = _settings.value.paired)
+            val previous = _settings.value
+            val linkChanged = value.linkTransport != previous.linkTransport || value.bluetoothAddress != previous.bluetoothAddress
+            val cleaned = cleanSettings(value).copy(paired = !linkChanged && previous.paired)
             validateSettings(cleaned)
+            if (linkChanged) {
+                check(_bridge.value.activeJob?.status?.finished != false) { "Дождись завершения записи перед сменой подключения" }
+                stop()
+            }
             store.save(cleaned)
             _settings.value = cleaned
             _bridge.update { it.copy(error = null) }
@@ -72,12 +83,24 @@ class CompanionManager private constructor(context: Context) {
 
     suspend fun inspectStick(): StickInfo = provisioner.inspect()
 
+    fun hasBluetoothPermission(): Boolean = BluetoothRfcommLink.hasPermission(app)
+
+    suspend fun bondedBluetoothDevices(): List<BondedStick> = withContext(Dispatchers.IO) { BluetoothRfcommLink.bondedDevices(app) }
+
+    suspend fun selectBluetoothDevice(address: String) {
+        require(bondedBluetoothDevices().any { it.address == address }) { "Устройство должно быть сопряжено в настройках Bluetooth" }
+        saveSettings(_settings.value.copy(linkTransport = LinkTransport.BLUETOOTH, bluetoothAddress = address))
+    }
+
     suspend fun provisionStick(ssid: String, password: String): StickInfo {
         DeviceProvisioner.validateWifi(ssid, password)
+        if (_settings.value.linkTransport != LinkTransport.WIFI) {
+            saveSettings(_settings.value.copy(linkTransport = LinkTransport.WIFI))
+        }
         // Persist the token before sending it: a killed activity cannot leave an unknown token on the stick.
         settingsMutex.withLock {
             withContext(Dispatchers.IO) {
-                val next = _settings.value.copy(hotspotSsid = ssid, hotspotPassword = password)
+                val next = _settings.value.copy(linkTransport = LinkTransport.WIFI, hotspotSsid = ssid, hotspotPassword = password)
                 store.save(next)
                 _settings.value = next
             }
@@ -85,9 +108,11 @@ class CompanionManager private constructor(context: Context) {
         val info = provisioner.provision(ssid, password, store.pairingToken)
         settingsMutex.withLock {
             withContext(Dispatchers.IO) {
-                val next = _settings.value.copy(paired = true)
-                store.save(next)
-                _settings.value = next
+                if (_settings.value.linkTransport == LinkTransport.WIFI) {
+                    val next = _settings.value.copy(paired = true)
+                    store.save(next)
+                    _settings.value = next
+                }
             }
         }
         return info
@@ -138,15 +163,45 @@ class CompanionManager private constructor(context: Context) {
     }
 
     internal suspend fun startServer() = withContext(Dispatchers.IO) {
+        // The token must survive a process kill before it is sent in the first Bluetooth hello.
+        settingsMutex.withLock { store.save(_settings.value) }
         synchronized(serverMonitor) {
-            if (server != null) return@synchronized
-            val created = BridgeHttpServer(store.pairingToken, handler = ::handleRequest,
-                onAuthenticated = { _bridge.update { it.copy(lastDeviceSeenAt = System.currentTimeMillis()) } },
+            if (server != null || bluetooth != null) return@synchronized
+            val epoch = synchronized(monitor) { ++linkEpoch }
+            val config = _settings.value
+            if (config.linkTransport == LinkTransport.BLUETOOTH) {
+                require(config.bluetoothAddress.isNotBlank()) { "Выбери стик в списке Bluetooth-устройств" }
+                check(hasBluetoothPermission()) { "Разреши HelperMic доступ к Bluetooth-устройствам" }
+                lateinit var created: BluetoothRfcommLink
+                created = BluetoothRfcommLink(app, config.bluetoothAddress, store.pairingToken, workScope,
+                    handler = { dispatchFromLink(it, epoch) },
+                    onState = { connected, message, error ->
+                        synchronized(serverMonitor) {
+                            if (bluetooth === created) _bridge.update { it.copy(linkStatus = message, phase = message,
+                                lastDeviceSeenAt = if (connected) System.currentTimeMillis() else 0, error = error) }
+                        }
+                    },
+                    onAuthenticated = {
+                        settingsMutex.withLock {
+                            if (synchronized(serverMonitor) { bluetooth === created } &&
+                                _settings.value.linkTransport == LinkTransport.BLUETOOTH && _settings.value.bluetoothAddress == config.bluetoothAddress && !_settings.value.paired) {
+                                val paired = _settings.value.copy(paired = true)
+                                store.save(paired)
+                                _settings.value = paired
+                            }
+                        }
+                    })
+                bluetooth = created
+                _bridge.update { it.copy(running = true, linkStatus = "Подключаю Bluetooth…", phase = "Подключаю Bluetooth…", error = null, lastDeviceSeenAt = 0) }
+                created.start()
+                return@synchronized
+            }
+            val created = BridgeHttpServer(store.pairingToken, handler = { dispatchFromLink(it, epoch) },
                 onFailure = ::reportServiceError)
             try {
                 created.start()
                 server = created
-                _bridge.update { it.copy(running = true, phase = "Ожидаю стик", error = null) }
+                _bridge.update { it.copy(running = true, linkStatus = "Ожидаю стик по Wi-Fi", phase = "Ожидаю стик", error = null) }
             } catch (e: Exception) {
                 created.close()
                 throw e
@@ -159,17 +214,26 @@ class CompanionManager private constructor(context: Context) {
             synchronized(monitor) {
                 // Close the admission gate before cancelling: an already-read HTTP request
                 // must not start a new inference after the foreground service has stopped.
-                _bridge.update { it.copy(running = false, phase = "Связь выключена", lastDeviceSeenAt = 0) }
+                ++linkEpoch
+                _bridge.update { it.copy(running = false, linkStatus = "Связь выключена", phase = "Связь выключена", lastDeviceSeenAt = 0) }
                 activeWorker?.cancel()
             }
             server?.close()
             server = null
+            bluetooth?.close()
+            bluetooth = null
         }
         recognizer.release()
     }
 
     internal fun reportServiceError(message: String) {
-        _bridge.update { it.copy(error = message, phase = message) }
+        _bridge.update { it.copy(error = message, phase = message, linkStatus = message) }
+    }
+
+    private fun dispatchFromLink(request: BridgeHttpServer.Request, epoch: Long): BridgeHttpServer.Response = synchronized(monitor) {
+        if (epoch != linkEpoch || !_bridge.value.running) return@synchronized response(503, JSONObject().put("error", "Связь остановлена"))
+        _bridge.update { it.copy(lastDeviceSeenAt = System.currentTimeMillis()) }
+        handleRequest(request)
     }
 
     private fun handleRequest(request: BridgeHttpServer.Request): BridgeHttpServer.Response {

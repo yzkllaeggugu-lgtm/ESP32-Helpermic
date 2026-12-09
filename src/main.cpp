@@ -8,6 +8,7 @@
 #include <esp_wifi.h>
 #include <WiFi.h>
 #include "WifiConnectionState.h"
+#include "BluetoothLink.h"
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <atomic>
@@ -243,7 +244,7 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.4.1";
+constexpr char VERSION[] = "0.4.2";
 constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 320, HEADROOM = 1024;
 constexpr size_t MAX_REPLY = 16384, MAX_SETUP_HEADERS = 1536, MAX_SETUP_BODY = 1536;
 constexpr uint32_t HEALTH_INTERVAL_MS = 10000, INBOX_INTERVAL_MS = 2000;
@@ -263,6 +264,10 @@ String ssid, password, base, key, stt, chatModel, extraCA;
 String phoneToken, apPassword, message, title = "READY";
 uint16_t phonePort = 8765;
 bool companionMode = true, answerAI = false, configuring = false;
+bool bluetoothMode = false, bluetoothSetup = false, pendingWifiSetup = false;
+helpermicbt::BluetoothLink bluetooth;
+char bluetoothName[32]{}, bluetoothAddress[18]{};
+String bluetoothError;
 bool recording = false, busy = false, resultPage = false, uiReady = false;
 bool aHeld = false, bHeld = false, pendingRecording = false, pendingSetup = false;
 bool wasConnected = false, phoneOnline = false, phoneReady = false;
@@ -275,13 +280,15 @@ float level = 0;
 std::vector<String> lines;
 size_t topLine = 0;
 
-enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording };
+enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording, BluetoothHello };
 enum class JobStage : uint8_t { Connecting, Uploading, Queued, Transcribing, Thinking };
 struct WorkerState {
   bool active = false, finished = false, success = false, ready = false;
   JobKind kind = JobKind::Health;
   JobStage stage = JobStage::Connecting;
   String result, heading, identifier;
+  uint32_t generation = 0;
+  bool saveBluetooth = false, saveComplete = false, saveSuccess = false;
 } worker;
 SemaphoreHandle_t workerMutex = nullptr;
 std::atomic<bool> cancelWorker(false);
@@ -298,6 +305,9 @@ WifiConnection wifiSnapshot() {
   return snapshot;
 }
 bool wifiReady() { return wifiSnapshot().ready(); }
+bool phoneLinkReady() { return bluetoothMode ? bluetooth.snapshot().authenticated : wifiReady(); }
+void startBluetoothSetup();
+void startBluetooth(bool pairing);
 
 void wifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   const uint32_t now = millis();
@@ -367,9 +377,10 @@ void header() {
   ui.setTextWrap(false, false); ui.setTextColor(MUTED);
   ui.setCursor(10, 8); ui.print("HELPERMIC "); ui.print(VERSION);
   ui.setCursor(122, 8);
-  const bool connected = wifiReady();
+  const bool useBluetooth = bluetoothMode || bluetoothSetup;
+  const bool connected = useBluetooth ? bluetooth.snapshot().authenticated : wifiReady();
   ui.setTextColor(connected ? UI_GREEN : MUTED);
-  ui.print(connected ? "WiFi OK" : "WiFi --");
+  ui.print(useBluetooth ? (connected ? "BT OK" : "BT --") : (connected ? "WiFi OK" : "WiFi --"));
   ui.setTextColor(MUTED); ui.setCursor(202, 8);
   ui.printf("%d%%", int(M5.Power.getBatteryLevel()));
   ui.drawFastHLine(10, 22, 220, LINE);
@@ -381,12 +392,25 @@ void footer(const char *label) {
 void draw() {
   if (!uiReady) return;
   header();
-  if (configuring) {
+  const auto bt = bluetooth.snapshot();
+  if (bt.confirmation) {
+    ui.setTextColor(UI_BLUE); ui.setCursor(10, 31); ui.print("COMPARE WITH PHONE");
+    ui.setTextSize(3); ui.setTextColor(TFT_WHITE); ui.setCursor(57, 55); ui.printf("%06u", unsigned(bt.number));
+    ui.setTextSize(1); ui.setTextColor(MUTED); ui.setCursor(10, 91); ui.print("Accept only matching numbers");
+    footer("M5: yes   B: no");
+  } else if (configuring && bluetoothSetup) {
+    ui.setTextColor(UI_BLUE); ui.setCursor(10, 31); ui.print("BLUETOOTH SETUP");
+    ui.setTextColor(TFT_WHITE); ui.setCursor(10, 49); ui.print(bluetoothName);
+    ui.setTextColor(MUTED); ui.setCursor(10, 65); ui.print("Pair in phone Bluetooth settings");
+    ui.setCursor(10, 83); ui.print(bluetoothError.isEmpty() ? "Then connect in HelperMic app" : bluetoothError.substring(0, 35));
+    if (bt.error) { ui.setCursor(10, 101); ui.printf("BT status: 0x%04X", unsigned(bt.error)); }
+    footer("Short B: WiFi setup");
+  } else if (configuring) {
     ui.setTextColor(UI_BLUE); ui.setCursor(10, 31); ui.print("CONNECT IN HELPERMIC APP");
     ui.setTextColor(TFT_WHITE); ui.setCursor(10, 49); ui.print("WiFi: HelperMic-Setup");
     ui.setCursor(10, 65); ui.print("Password: "); ui.print(apPassword);
     ui.setTextColor(MUTED); ui.setCursor(10, 86); ui.print("Setup IP: 192.168.4.1");
-    footer(leaveSetupAt ? "Saved. Enable phone hotspot" : "2.4 GHz hotspot required");
+    footer(leaveSetupAt ? "Saved. Enable phone hotspot" : "Short B: Bluetooth setup");
   } else if (resultPage) {
     ui.setTextColor(UI_BLUE); ui.setCursor(10, 29); ui.print(title);
     ui.setTextColor(MUTED); ui.setCursor(184, 29);
@@ -402,7 +426,8 @@ void draw() {
     ui.fillCircle(15, 35, 4, accent); ui.setTextColor(TFT_WHITE);
     ui.setCursor(25, 31);
     if (busy || recording) ui.print(title);
-    else if (!connection.ready()) ui.print(wifiPhaseLabel(connection.phase()));
+    else if (bluetoothMode && !bt.authenticated) ui.print(bt.connected ? "CONNECTING PHONE" : "WAITING FOR BLUETOOTH");
+    else if (!bluetoothMode && !connection.ready()) ui.print(wifiPhaseLabel(connection.phase()));
     else if (!companionMode) ui.print("READY / DIRECT API");
     else ui.print(phoneOnline && phoneReady ? "PHONE READY" : phoneOnline ? "CHECK MODEL IN APP" : "OPEN HELPERMIC APP");
     if (busy) {
@@ -422,6 +447,15 @@ void draw() {
       const int w = int(220.0 * used / LIMIT);
       if (w > 0) ui.fillRoundRect(10, 103, w, 5, 2, accent);
       footer("Release M5 to send");
+    } else if (bluetoothMode) {
+      ui.setTextSize(1); ui.setTextColor(MUTED);
+      ui.setCursor(10, 50); ui.print(bluetoothName);
+      ui.setCursor(10, 68); ui.print("Audio from stick / AI on phone");
+      ui.setCursor(10, 86); ui.print(bt.authenticated ? "Local Bluetooth link connected" : "Enable link in HelperMic app");
+      ui.setCursor(10, 101);
+      if (bt.error) ui.printf("BT status: 0x%04X", unsigned(bt.error));
+      else if (!bluetoothError.isEmpty()) ui.print(bluetoothError.substring(0, 35));
+      footer("Hold M5: REC   Hold B: setup");
     } else {
       ui.setTextSize(1); ui.setTextColor(MUTED);
       ui.setCursor(10, 50); ui.print("SSID "); ui.print(ssid.substring(0, 30));
@@ -491,8 +525,10 @@ void loadConfig() {
     if (!deserializeJson(doc, config)) {
       const String s = doc["ssid"] | "", p = doc["password"] | "", token = doc["token"] | "";
       const int port = doc["phone_port"] | 8765;
-      if (validWifi(s, p) && validToken(token) && port >= 1024 && port <= 65535) {
-        ssid = s; password = p; phoneToken = token; phonePort = uint16_t(port); companionMode = true;
+      const String transport = doc["transport"] | "wifi";
+      const bool bt = transport == "bluetooth";
+      if ((transport == "wifi" || bt) && ((bt && s.isEmpty()) || validWifi(s, p)) && validToken(token) && port >= 1024 && port <= 65535) {
+        ssid = s; password = p; phoneToken = token; phonePort = uint16_t(port); companionMode = true; bluetoothMode = bt;
       }
     }
   }
@@ -537,11 +573,11 @@ void processSetupRequest() {
     setupError(400, "SSID must be 1-32 bytes, password empty or 8-63 bytes, token 64 lowercase hex characters, port 1024-65535"); return;
   }
   JsonDocument clean;
-  clean["ssid"] = s; clean["password"] = p; clean["token"] = token; clean["phone_port"] = port;
+  clean["ssid"] = s; clean["password"] = p; clean["token"] = token; clean["phone_port"] = port; clean["transport"] = "wifi";
   String stored; serializeJson(clean, stored);
   // One NVS value makes the settings update atomic if power is interrupted.
   if (prefs.putString("phone_cfg", stored) != stored.length()) { setupError(500, "Could not save settings"); return; }
-  ssid = s; password = p; phoneToken = token; phonePort = uint16_t(port); companionMode = true;
+  ssid = s; password = p; phoneToken = token; phonePort = uint16_t(port); companionMode = true; bluetoothMode = false;
   setupReply(200, "{\"ok\":true,\"protocol\":1,\"retry_seconds\":10}");
   leaveSetupAt = millis() + 1800; draw();
 }
@@ -631,6 +667,7 @@ void restartWifiDriver() {
   portEXIT_CRITICAL(&wifiStateMutex);
 }
 void startStation() {
+  bluetooth.end(); bluetoothMode = false; bluetoothSetup = false;
   configuring = false; leaveSetupAt = 0; phoneOnline = false; phoneReady = false; wasConnected = false;
   resetSetupClient(); setupServer.end();
   lastHealth = millis() - HEALTH_INTERVAL_MS; lastInbox = millis() - INBOX_INTERVAL_MS;
@@ -638,6 +675,7 @@ void startStation() {
   resultPage = false; busy = false; title = "WAITING FOR HOTSPOT"; draw();
 }
 void startPortal() {
+  bluetooth.end(); bluetoothMode = false; bluetoothSetup = false;
   configuring = true; busy = false; recording = false; resultPage = false;
   pendingRecording = false; pendingSetup = false; leaveSetupAt = 0; aHeld = false; bHeld = false;
   pendingInboxId = ""; pendingInboxTitle = ""; pendingInboxText = ""; pendingAck = ""; lastInboxId = "";
@@ -652,6 +690,28 @@ void startPortal() {
   }
   setupServer.begin(); setupServer.setNoDelay(true); draw();
 }
+void startBluetooth(bool pairing) {
+  configuring = pairing; bluetoothSetup = pairing; bluetoothMode = true;
+  busy = recording = resultPage = pendingRecording = pendingSetup = false;
+  pendingWifiSetup = false; leaveSetupAt = 0; aHeld = bHeld = false;
+  phoneOnline = phoneReady = wasConnected = false; bluetoothError = "";
+  pendingInboxId = ""; pendingInboxTitle = ""; pendingInboxText = ""; pendingAck = ""; lastInboxId = "";
+  M5.Mic.end(); resetSetupClient(); setupServer.end();
+  portENTER_CRITICAL(&wifiStateMutex);
+  wifiConnection.disable();
+  portEXIT_CRITICAL(&wifiStateMutex);
+  if (!WiFi.mode(WIFI_OFF)) {
+    bluetoothError = "WiFi stop failed. Restart stick."; draw(); return;
+  }
+  if (pairing) bluetooth.disconnect(bluetooth.snapshot().generation);
+  if (!bluetooth.begin(bluetoothName)) {
+    bluetoothError = "Bluetooth init failed. Try restart."; draw(); return;
+  }
+  bluetooth.setPairing(pairing);
+  lastHealth = millis() - HEALTH_INTERVAL_MS; lastInbox = millis() - INBOX_INTERVAL_MS;
+  draw();
+}
+void startBluetoothSetup() { startBluetooth(true); }
 void serviceWifi() {
   const uint32_t now = millis();
   portENTER_CRITICAL(&wifiStateMutex);
@@ -709,10 +769,194 @@ void finishWorker(bool success, const String &heading, const String &text, bool 
   worker.success = success; worker.heading = heading; worker.result = text; worker.ready = ready; worker.identifier = id; worker.finished = true;
   xSemaphoreGive(workerMutex);
 }
+bool bluetoothReadExact(uint32_t generation, uint8_t *output, size_t count,
+                        uint32_t started, uint32_t timeout, String &detail) {
+  size_t offset = 0;
+  while (offset < count) {
+    if (cancelWorker.load() || millis() - started >= timeout) {
+      detail = cancelWorker.load() ? "Cancelled" : "Bluetooth frame timed out";
+      bluetooth.disconnect(generation); return false;
+    }
+    const int received = bluetooth.read(generation, output + offset, min(size_t(512), count - offset));
+    if (received < 0) { detail = "Bluetooth disconnected. Reconnect in the app."; return false; }
+    if (!received) vTaskDelay(pdMS_TO_TICKS(5));
+    else offset += size_t(received);
+  }
+  return true;
+}
+bool bluetoothReadHeader(uint32_t generation, JsonDocument &doc, uint32_t started, uint32_t timeout, String &detail) {
+  helpermicbt::HeaderAccumulator header;
+  uint8_t chunk[128];
+  while (!header.ready() && !header.failed()) {
+    const size_t count = min(header.wanted(), sizeof(chunk));
+    if (!bluetoothReadExact(generation, chunk, count, started, timeout, detail)) return false;
+    if (header.consume(chunk, count) != count) { detail = "Invalid Bluetooth header boundary"; break; }
+  }
+  if (!header.ready() || !helpermicbt::validHeaderText(header.data(), header.length()) ||
+      deserializeJson(doc, header.data(), header.length()) || !doc.is<JsonObject>()) {
+    detail = "Invalid Bluetooth frame header"; bluetooth.disconnect(generation); return false;
+  }
+  return true;
+}
+bool bluetoothJsonString(JsonVariantConst value, const char *expected) {
+  if (!value.is<const char *>()) return false;
+  const JsonString text = value.as<JsonString>();
+  const size_t size = strlen(expected);
+  return text.size() == size && memcmp(text.c_str(), expected, size) == 0;
+}
+bool bluetoothWriteHeader(uint32_t generation, const JsonDocument &doc,
+                          uint32_t started, uint32_t timeout, String &detail) {
+  String header;
+  const size_t expected = measureJson(doc);
+  if (doc.overflowed() || expected == 0 || expected > helpermicbt::HeaderMax ||
+      serializeJson(doc, header) != expected || header.length() != expected) {
+    detail = "Bluetooth header allocation failed"; bluetooth.disconnect(generation); return false;
+  }
+  uint8_t prefix[4];
+  if (!helpermicbt::encodeHeaderLength(uint32_t(expected), prefix) ||
+      !bluetooth.write(generation, prefix, sizeof(prefix), started, timeout, &cancelWorker) ||
+      !bluetooth.write(generation, reinterpret_cast<const uint8_t *>(header.c_str()), header.length(), started, timeout, &cancelWorker)) {
+    detail = cancelWorker.load() ? "Cancelled" : "Bluetooth send failed. Reconnect in the app.";
+    bluetooth.disconnect(generation); return false;
+  }
+  return true;
+}
+bool bluetoothHexId(const String &id) {
+  if (id.length() != 32) return false;
+  for (size_t i = 0; i < id.length(); ++i)
+    if (!((id[i] >= '0' && id[i] <= '9') || (id[i] >= 'a' && id[i] <= 'f'))) return false;
+  return true;
+}
+bool bluetoothRoute(const String &path, const char *method, const String &contentType, size_t count) {
+  if (!strcmp(method, "GET") && count == 0 && contentType.isEmpty())
+    return path == "/v1/health" || path == "/v1/inbox" ||
+        (path.startsWith("/v1/jobs/") && bluetoothHexId(path.substring(9)));
+  if (strcmp(method, "POST")) return false;
+  if (path == "/v1/jobs") return contentType == "audio/wav" && count >= 44 && count <= helpermicbt::RequestBodyMax;
+  return count == 0 && contentType.isEmpty() && path.startsWith("/v1/inbox/") && path.endsWith("/ack") &&
+      path.length() == 46 && bluetoothHexId(path.substring(10, 42));
+}
+bool bluetoothHandshake(uint32_t generation, const String &savedToken, String &detail);
+bool requestBluetooth(const String &path, const char *method, const String &contentType,
+                      uint8_t *data, size_t count, String &response, String &detail, int &status) {
+  auto connection = bluetooth.snapshot();
+  // An accepted recording may be polling while the phone reconnects. Let its
+  // existing worker authenticate that fresh stream; never replay the WAV POST.
+  if (connection.connected && !connection.authenticated) {
+    if (!bluetoothHandshake(connection.generation, phoneToken, detail)) return false;
+    connection = bluetooth.snapshot();
+  }
+  const uint32_t generation = connection.generation;
+  if (!connection.authenticated || !bluetoothRoute(path, method, contentType, count)) {
+    detail = "Bluetooth link unavailable or invalid request. Connect in the app."; return false;
+  }
+  const uint32_t id = bluetooth.beginRequest(generation);
+  if (!id) { detail = "Bluetooth session must reconnect"; bluetooth.disconnect(generation); return false; }
+  const uint32_t started = millis();
+  constexpr uint32_t timeout = 90000;
+  JsonDocument header;
+  header["v"] = 1; header["type"] = "request"; header["id"] = id;
+  header["method"] = method; header["path"] = path; header["content_type"] = contentType; header["length"] = count;
+  if (!bluetoothWriteHeader(generation, header, started, timeout, detail) ||
+      (count && !bluetooth.write(generation, data, count, started, timeout, &cancelWorker))) {
+    if (detail.isEmpty()) detail = "Bluetooth upload failed. Check phone history before recording again.";
+    bluetooth.disconnect(generation); return false;
+  }
+  header.clear();
+  if (!bluetoothReadHeader(generation, header, started, timeout, detail)) { bluetooth.disconnect(generation); return false; }
+  if (!header["v"].is<uint32_t>() || !header["id"].is<uint32_t>() || !header["length"].is<uint32_t>() ||
+      !header["status"].is<uint32_t>() || !bluetoothJsonString(header["type"], "response") ||
+      !bluetoothJsonString(header["content_type"], "application/json") ||
+      !helpermicbt::validResponse(header["v"].as<uint32_t>(), header["id"].as<uint32_t>(), header["length"].as<uint32_t>(),
+          header["status"].as<uint32_t>(), id, "application/json")) {
+    detail = "Invalid Bluetooth response or request ID"; bluetooth.disconnect(generation); return false;
+  }
+  const size_t length = header["length"].as<uint32_t>();
+  status = header["status"].as<int>(); response = "";
+  if (length && !response.reserve(length)) { detail = "Response memory unavailable"; bluetooth.disconnect(generation); return false; }
+  uint8_t chunk[512];
+  for (size_t offset = 0; offset < length;) {
+    const size_t take = min(sizeof(chunk), length - offset);
+    if (!bluetoothReadExact(generation, chunk, take, started, timeout, detail) ||
+        !response.concat(reinterpret_cast<const char *>(chunk), unsigned(take))) {
+      if (detail.isEmpty()) detail = "Response memory unavailable";
+      bluetooth.disconnect(generation); return false;
+    }
+    offset += take;
+  }
+  JsonDocument body;
+  if (length && (!helpermicbt::validJsonObjectText(response.c_str(), response.length(), helpermicbt::ResponseBodyMax) || deserializeJson(body, response))) {
+    detail = "Invalid Bluetooth response JSON"; bluetooth.disconnect(generation); return false;
+  }
+  if (!bluetooth.finishResponse(generation, id)) {
+    detail = "Bluetooth session changed during response"; bluetooth.disconnect(generation); return false;
+  }
+  if (status < 200 || status >= 300) {
+    if (body["error"].is<const char *>()) detail = body["error"].as<String>();
+    if (detail.isEmpty()) detail = "Check recognition/API settings in the phone app.";
+    detail = "Phone " + String(status) + "\n" + detail;
+    return false;
+  }
+  return true;
+}
+
+bool bluetoothHandshake(uint32_t generation, const String &savedToken, String &detail) {
+  const auto connection = bluetooth.snapshot();
+  if (!connection.connected || connection.generation != generation) { detail = "Phone disconnected"; return false; }
+  const uint32_t started = connection.connectedAt;
+  constexpr uint32_t timeout = 20000;
+  JsonDocument header;
+  if (!bluetoothReadHeader(generation, header, started, timeout, detail) ||
+      !header["v"].is<uint32_t>() || !header["id"].is<uint32_t>() || !header["length"].is<uint32_t>() ||
+      !bluetoothJsonString(header["type"], "hello") || !header["token"].is<const char *>() ||
+      !helpermicbt::validHello(header["v"].as<uint32_t>(), header["id"].as<uint32_t>(), header["length"].as<uint32_t>(),
+          header["token"].as<JsonString>().c_str(), header["token"].as<JsonString>().size())) {
+    bluetooth.disconnect(generation); if (detail.isEmpty()) detail = "Invalid Bluetooth handshake"; return false;
+  }
+  const String supplied = header["token"].as<String>();
+  const auto current = bluetooth.snapshot();
+  const bool physicalSetup = current.connected && current.generation == generation && current.pairing;
+  const auto decision = helpermicbt::tokenDecision(savedToken.c_str(), savedToken.length(), supplied.c_str(), supplied.length(), physicalSetup);
+  bool accepted = decision != helpermicbt::TokenDecision::Reject;
+  if (!accepted) detail = "Hold B for Bluetooth setup";
+  if (accepted && physicalSetup) {
+    // Preferences and shared config Strings are main-task-owned. Request the
+    // atomic NVS update and wait within this connection's handshake deadline.
+    xSemaphoreTake(workerMutex, portMAX_DELAY);
+    worker.identifier = supplied; worker.saveBluetooth = true;
+    worker.saveComplete = false; worker.saveSuccess = false;
+    xSemaphoreGive(workerMutex);
+    bool complete = false;
+    while (millis() - started < timeout && !cancelWorker.load()) {
+      const auto live = bluetooth.snapshot();
+      if (!live.connected || live.generation != generation) break;
+      xSemaphoreTake(workerMutex, portMAX_DELAY);
+      complete = worker.saveComplete;
+      if (complete) accepted = worker.saveSuccess;
+      xSemaphoreGive(workerMutex);
+      if (complete) break;
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (!complete) { bluetooth.disconnect(generation); detail = "Bluetooth setup interrupted"; return false; }
+    if (!accepted) detail = "Could not save pairing. Hold B and retry.";
+  }
+  header.clear();
+  header["v"] = 1; header["type"] = "hello_ack"; header["id"] = 0; header["length"] = 0; header["ok"] = accepted;
+  if (accepted) {
+    header["device"] = "HelperMic"; header["version"] = VERSION; header["device_id"] = bluetoothAddress;
+  } else header["error"] = detail;
+  if (!bluetoothWriteHeader(generation, header, started, timeout, detail) || !accepted || !bluetooth.authorize(generation)) {
+    bluetooth.disconnect(generation);
+    if (detail.isEmpty()) detail = "Bluetooth handshake failed"; return false;
+  }
+  return true;
+}
+
 bool requestHttp(const String &url, const String &auth, const char *method, const String &contentType,
                  uint8_t *data, size_t count, String &response, String &detail, int &status,
                  uint16_t timeout = 10000, bool useExtraCA = false) {
   if (cancelWorker.load()) { detail = "Cancelled"; return false; }
+  if (url.startsWith("bt://phone/")) return requestBluetooth(url.substring(10), method, contentType, data, count, response, detail, status);
   if (!wifiReady()) { detail = "Wi-Fi offline. Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds."; return false; }
   const bool secure = url.startsWith("https://");
   if (!secure && !url.startsWith("http://")) { detail = "Invalid HTTP/HTTPS API URL"; return false; }
@@ -763,7 +1007,7 @@ bool requestHttp(const String &url, const String &auth, const char *method, cons
   }
   return true;
 }
-String phoneBase() { return "http://" + WiFi.gatewayIP().toString() + ":" + String(phonePort); }
+String phoneBase() { return bluetoothMode ? "bt://phone" : "http://" + WiFi.gatewayIP().toString() + ":" + String(phonePort); }
 bool validJobId(const String &id) {
   if (id.isEmpty() || id.length() > 80) return false;
   for (size_t i = 0; i < id.length(); ++i) {
@@ -793,7 +1037,7 @@ void performPhoneRecording() {
       if (cancelWorker.load()) break;
       // Let the main loop's 10-second Wi-Fi reconnection recover an accepted
       // job. Polling is safe to retry; submitting the WAV again is not.
-      if (!wifiReady()) { setStage(JobStage::Connecting); continue; }
+      if (!phoneLinkReady()) { setStage(JobStage::Connecting); continue; }
       if ((status > 0 && status < 500) || ++consecutiveErrors >= 5) { finishWorker(false, "PHONE ERROR", detail); return; }
       continue;
     }
@@ -888,9 +1132,14 @@ void workerTask(void *) {
   // FreeRTOS task deletion does not unwind C++ locals. End their scope first.
   {
     xSemaphoreTake(workerMutex, portMAX_DELAY);
-    const JobKind kind = worker.kind; const String id = worker.identifier;
+    const JobKind kind = worker.kind; const String id = worker.identifier; const uint32_t generation = worker.generation;
     xSemaphoreGive(workerMutex);
-    if (kind == JobKind::Health) {
+    if (kind == JobKind::BluetoothHello) {
+      String detail;
+      const bool ok = bluetoothHandshake(generation, id, detail);
+      finishWorker(ok, "BLUETOOTH", detail);
+    }
+    else if (kind == JobKind::Health) {
       String response, detail; int status = 0;
       bool ok = requestHttp(phoneBase() + "/v1/health", phoneToken, "GET", "", nullptr, 0, response, detail, status, 3000);
       JsonDocument doc;
@@ -911,6 +1160,8 @@ void startWorker(JobKind kind, const String &id = "") {
   xSemaphoreTake(workerMutex, portMAX_DELAY);
   worker.active = true; worker.finished = false; worker.success = false; worker.ready = false;
   worker.kind = kind; worker.stage = JobStage::Uploading; worker.result = ""; worker.heading = ""; worker.identifier = id;
+  worker.generation = bluetooth.snapshot().generation;
+  worker.saveBluetooth = worker.saveComplete = worker.saveSuccess = false;
   xSemaphoreGive(workerMutex);
   if (xTaskCreate(workerTask, "helpermic-net", 16384, nullptr, 1, nullptr) != pdPASS)
     finishWorker(false, "MEMORY ERROR", "Could not start network worker. Restart the stick.");
@@ -921,12 +1172,33 @@ void serviceWorker() {
   if (!worker.active) { xSemaphoreGive(workerMutex); return; }
   finished = worker.finished; kind = worker.kind; stage = worker.stage;
   success = worker.success; ready = worker.ready;
+  const bool saveBluetooth = !finished && kind == JobKind::BluetoothHello && worker.saveBluetooth;
+  const uint32_t generation = worker.generation;
+  if (saveBluetooth) { id = worker.identifier; worker.saveBluetooth = false; }
   if (finished) { result = worker.result; heading = worker.heading; id = worker.identifier; worker.result = ""; worker.heading = ""; worker.identifier = ""; worker.active = false; }
   xSemaphoreGive(workerMutex);
+  if (saveBluetooth) {
+    const auto connection = bluetooth.snapshot();
+    bool saved = !cancelWorker.load() && connection.connected && connection.generation == generation && connection.pairing && validToken(id);
+    if (saved) {
+      JsonDocument config;
+      config["transport"] = "bluetooth"; config["ssid"] = ssid; config["password"] = password;
+      config["token"] = id; config["phone_port"] = phonePort;
+      String stored; serializeJson(config, stored);
+      saved = !config.overflowed() && stored.length() && stored.length() <= MAX_SETUP_BODY && prefs.putString("phone_cfg", stored) == stored.length();
+      if (saved) {
+        phoneToken = id; companionMode = true; bluetoothMode = true;
+        bluetooth.setPairing(false); configuring = false; bluetoothSetup = false;
+      }
+    }
+    xSemaphoreTake(workerMutex, portMAX_DELAY);
+    worker.saveSuccess = saved; worker.saveComplete = true;
+    xSemaphoreGive(workerMutex);
+  }
   if (!finished) {
     if (kind == JobKind::Recording && !pendingSetup) {
       switch (stage) {
-        case JobStage::Connecting: title = "CONNECTING"; message = companionMode ? "Waiting for hotspot..." : "Secure clock / network"; break;
+        case JobStage::Connecting: title = "CONNECTING"; message = companionMode ? (bluetoothMode ? "Waiting for Bluetooth..." : "Waiting for hotspot...") : "Secure clock / network"; break;
         case JobStage::Uploading: title = "SENDING VOICE"; message = companionMode ? "Sending to phone..." : "Sending to API..."; break;
         case JobStage::Queued: title = "QUEUED"; message = "Waiting for phone..."; break;
         case JobStage::Transcribing: title = "TRANSCRIBING"; message = "Recognizing speech..."; break;
@@ -935,7 +1207,27 @@ void serviceWorker() {
     }
     return;
   }
-  if (pendingSetup) { pendingSetup = false; pendingRecording = false; busy = false; startPortal(); return; }
+  if (pendingSetup) {
+    const bool wifi = pendingWifiSetup;
+    pendingSetup = false; pendingWifiSetup = false; pendingRecording = false; busy = false;
+    if (wifi) startPortal(); else startBluetoothSetup();
+    return;
+  }
+  if (kind == JobKind::BluetoothHello) {
+    bluetoothError = success ? "" : result;
+    if (success) {
+      bluetooth.setPairing(false); configuring = bluetoothSetup = false;
+      lastHealth = millis() - HEALTH_INTERVAL_MS; lastInbox = millis() - INBOX_INTERVAL_MS;
+    }
+    if (pendingRecording) {
+      pendingRecording = false;
+      if (success) startWorker(JobKind::Recording);
+      else showResult("BLUETOOTH", result);
+      return;
+    }
+    if (!recording) draw();
+    return;
+  }
   if (kind == JobKind::Recording) { showResult(heading, result); return; }
   if (kind == JobKind::Health) { phoneOnline = success; phoneReady = ready; }
   if (kind == JobKind::Inbox && success && id.length()) {
@@ -955,7 +1247,9 @@ void serviceInboxDisplay() {
 void sendRecording() {
   recording = false; M5.Mic.end(); level = 0;
   if (used < RATE / 4) { error("Recording too short. Hold M5 while speaking."); return; }
-  if (!wifiReady()) { error("Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds. Hold B for setup."); return; }
+  if (!(companionMode ? phoneLinkReady() : wifiReady())) {
+    error(bluetoothMode ? "Connect the stick in the HelperMic app over Bluetooth. Hold B for setup." : "Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds. Hold B for setup."); return;
+  }
   working("SENDING VOICE", companionMode ? "Sending to phone..." : "Sending to API...");
   if (workerActive()) pendingRecording = true;
   else startWorker(JobKind::Recording);
@@ -976,20 +1270,62 @@ void setup() {
   storage = reinterpret_cast<uint8_t *>(heap_caps_malloc(HEADROOM + LIMIT * 2 + 64, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if (storage) audio = reinterpret_cast<int16_t *>(storage + HEADROOM);
   if (!prefs.begin("helpermic", false)) { error("Settings memory unavailable. Restart the stick."); uiReady = false; return; }
+  uint8_t address[6]{};
+  if (esp_read_mac(address, ESP_MAC_BT) != ESP_OK) { error("Bluetooth address unavailable. Restart the stick."); uiReady = false; return; }
+  snprintf(bluetoothAddress, sizeof(bluetoothAddress), "%02X:%02X:%02X:%02X:%02X:%02X",
+      address[0], address[1], address[2], address[3], address[4], address[5]);
+  snprintf(bluetoothName, sizeof(bluetoothName), "HelperMic-%02X%02X%02X", address[3], address[4], address[5]);
   loadConfig(); WiFi.persistent(false); WiFi.setAutoReconnect(false); WiFi.onEvent(wifiEvent); M5.update();
-  if (ssid.isEmpty() || (companionMode && !validToken(phoneToken)) || M5.BtnB.isPressed()) startPortal();
+  if (M5.BtnB.isPressed()) startBluetoothSetup();
+  else if (bluetoothMode && validToken(phoneToken)) startBluetooth(false);
+  else if (ssid.isEmpty() || (companionMode && !validToken(phoneToken))) startBluetoothSetup();
   else startStation();
 }
 void loop() {
   M5.update();
   if (!uiReady) { delay(100); return; }
+  bluetooth.service();
+  const auto confirmation = bluetooth.snapshot();
+  if (confirmation.confirmation) {
+    aHeld = bHeld = false;
+    if (M5.BtnA.wasPressed()) bluetooth.confirm(true);
+    else if (M5.BtnB.wasPressed()) bluetooth.confirm(false);
+    if (millis() - lastDraw >= 150) draw();
+    delay(2); return;
+  }
+  serviceWorker();
+  if (bluetoothMode) {
+    auto connection = bluetooth.snapshot();
+    if (connection.connected && !connection.authenticated && millis() - connection.connectedAt >= 20000) {
+      bluetooth.disconnect(connection.generation); connection = bluetooth.snapshot();
+    }
+    if (connection.authenticated != wasConnected) {
+      wasConnected = connection.authenticated; phoneOnline = phoneReady = false;
+      lastHealth = millis() - HEALTH_INTERVAL_MS;
+      if (!recording && !busy) draw();
+    }
+    if (connection.connected && !connection.authenticated && !workerActive() && !pendingSetup)
+      startWorker(JobKind::BluetoothHello, phoneToken);
+  } else serviceWifi();
   if (configuring) {
-    handleSetupClient();
-    if (leaveSetupAt && int32_t(millis() - leaveSetupAt) >= 0) startStation();
+    if (M5.BtnB.wasPressed()) bHeld = true;
+    if (M5.BtnB.wasReleased() && bHeld && !leaveSetupAt && !pendingSetup) {
+      bHeld = false;
+      if (workerActive()) {
+        pendingSetup = true; pendingWifiSetup = bluetoothSetup; cancelWorker.store(true);
+        bluetooth.disconnect(bluetooth.snapshot().generation);
+      } else if (bluetoothSetup) startPortal();
+      else startBluetoothSetup();
+      return;
+    }
+    if (!bluetoothSetup) {
+      handleSetupClient();
+      if (leaveSetupAt && int32_t(millis() - leaveSetupAt) >= 0) startStation();
+    }
     if (millis() - lastDraw >= 1000) draw();
     delay(2); return;
   }
-  serviceWifi(); serviceWorker(); serviceInboxDisplay();
+  serviceInboxDisplay();
   if (configuring) return;
   if (M5.BtnA.wasPressed()) { aStart = millis(); aHeld = !busy; }
   if (M5.BtnB.wasPressed()) { bStart = millis(); bHeld = true; }
@@ -1010,13 +1346,17 @@ void loop() {
   if (!busy && aHeld && M5.BtnA.isPressed() && millis() - aStart >= 350) { aHeld = false; beginRecording(); return; }
   if (bHeld && M5.BtnB.isPressed() && millis() - bStart >= 5000) {
     bHeld = false; aHeld = false;
-    if (workerActive()) { pendingSetup = true; pendingRecording = false; cancelWorker.store(true); working("CANCELLING", "Waiting for network..."); }
-    else startPortal();
+    pendingWifiSetup = false;
+    if (workerActive()) {
+      pendingSetup = true; pendingRecording = false; cancelWorker.store(true);
+      bluetooth.disconnect(bluetooth.snapshot().generation);
+      working("CANCELLING", "Waiting for network...");
+    } else startBluetoothSetup();
     return;
   }
   if (M5.BtnA.wasReleased() && aHeld) { aHeld = false; if (resultPage && topLine) { --topLine; draw(); } }
   if (M5.BtnB.wasReleased() && bHeld) { bHeld = false; if (resultPage && topLine + 5 < lines.size()) { ++topLine; draw(); } }
-  if (!busy && !recording && !workerActive() && companionMode && wifiReady()) {
+  if (!busy && !recording && !workerActive() && companionMode && phoneLinkReady()) {
     if (millis() - lastHealth >= HEALTH_INTERVAL_MS) { lastHealth = millis(); startWorker(JobKind::Health); }
     else if (millis() - lastInbox >= INBOX_INTERVAL_MS) {
       lastInbox = millis();

@@ -106,7 +106,7 @@ private fun HelperTheme(content: @Composable () -> Unit) {
 }
 
 private enum class Tab(val title: String, val icon: ImageVector) {
-    DEVICE("Стик", Icons.Rounded.Wifi), SPEECH("Речь", Icons.Rounded.GraphicEq),
+    DEVICE("Стик", Icons.Rounded.Sensors), SPEECH("Речь", Icons.Rounded.GraphicEq),
     API("API", Icons.Rounded.Tune), HISTORY("История", Icons.Rounded.History)
 }
 
@@ -127,10 +127,29 @@ private fun HelperApp(vm: HelperViewModel) {
     val importFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.importModel(importId, uri)
     }
-    fun startBridge() {
+    fun startWithNotification() {
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
             permission.launch(Manifest.permission.POST_NOTIFICATIONS)
         else vm.start()
+    }
+    var startAfterBluetoothPermission by remember { mutableStateOf(false) }
+    val bluetoothPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            if (startAfterBluetoothPermission) startWithNotification() else vm.refreshBluetoothDevices()
+        } else vm.announce("Для связи со стиком разреши доступ к Bluetooth-устройствам в настройках HelperMic")
+        startAfterBluetoothPermission = false
+    }
+    fun startBridge() {
+        if (settings.linkTransport == LinkTransport.BLUETOOTH && !vm.manager.hasBluetoothPermission() && Build.VERSION.SDK_INT >= 31) {
+            startAfterBluetoothPermission = true
+            bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        } else startWithNotification()
+    }
+    fun refreshBluetooth() {
+        if (!vm.manager.hasBluetoothPermission() && Build.VERSION.SDK_INT >= 31) {
+            startAfterBluetoothPermission = false
+            bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        } else vm.refreshBluetoothDevices()
     }
     LaunchedEffect(vm) { vm.notice.collect { snackbar.showSnackbar(it, duration = SnackbarDuration.Long) } }
     Scaffold(
@@ -168,7 +187,7 @@ private fun HelperApp(vm: HelperViewModel) {
                 if (operation != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Lime, trackColor = Raised)
                 when (Tab.entries[tab]) {
                     Tab.DEVICE -> DeviceScreen(settings, bridge, operation, stick, vm,
-                        onStart = { startBridge() }, onSpeech = { tab = 1 }, onHistory = { tab = 3 })
+                        onStart = { startBridge() }, onSpeech = { tab = 1 }, onHistory = { tab = 3 }, onRefreshBluetooth = { refreshBluetooth() })
                     Tab.SPEECH -> SpeechScreen(settings, download, revision, vm, onImport = { id ->
                         importId = id; importFile.launch(arrayOf("application/octet-stream", "*/*"))
                     })
@@ -185,7 +204,9 @@ private fun HelperApp(vm: HelperViewModel) {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text("Удерживай большую M5, пока говоришь. Отпусти — запись уйдёт на телефон, а текст или ответ появится на стике.")
                 Text("Короткое M5 — прокрутка вверх. Маленькая B — вниз. Удержание B 5 секунд — настройка подключения.")
-                Text("Телефон держит точку доступа и обрабатывает звук в фоне. После настройки оставь связь включённой. Для работы без интернета отключи ответ ИИ и скачай модель речи.")
+                Text("Bluetooth передаёт запись со стика на телефон без точки доступа. Телефон распознаёт речь и отправляет текст в API через свою обычную сеть, включая VPN. WDTT менять не нужно.")
+                Text("Для первого сопряжения удерживай B 5 секунд. В настройках Bluetooth телефона выбери HelperMic и сравни код на обоих экранах: M5 — подтвердить, B — отклонить. Затем выбери стик в приложении и включи связь.")
+                Text("Wi-Fi остаётся дополнительным режимом. Короткое B на экране настройки стика переключает Bluetooth и Wi-Fi. Для работы без интернета скачай модель речи и отключи ответ ИИ.")
                 Text("Яндекс-клавиатура не принимает запись стика через публичный API. Локальный Whisper работает с самой записью; микрофон телефона приложению не нужен.", color = Muted)
                 Text("HelperMic ${BuildConfig.VERSION_NAME} · Android 10+ · ARM64\nWhisper.cpp / GGML — MIT. Модели Whisper — MIT. Лицензии включены в APK.", fontSize = 12.sp, color = Muted)
             }
@@ -196,12 +217,13 @@ private fun HelperApp(vm: HelperViewModel) {
 
 @Composable
 private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: String?, stick: String?, vm: HelperViewModel,
-                         onStart: () -> Unit, onSpeech: () -> Unit, onHistory: () -> Unit) {
+                         onStart: () -> Unit, onSpeech: () -> Unit, onHistory: () -> Unit, onRefreshBluetooth: () -> Unit) {
     val context = LocalContext.current
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(bridge.running) { while (true) { now = System.currentTimeMillis(); delay(2000) } }
     val connected = bridge.running && bridge.lastDeviceSeenAt > 0 && now - bridge.lastDeviceSeenAt < 25_000
     val processing = bridge.activeJob?.status?.finished == false
+    val bluetoothMode = settings.linkTransport == LinkTransport.BLUETOOTH
     val modelReady = vm.models.isInstalled(settings.offlineModelId)
     var setupOpen by rememberSaveable(settings.paired) { mutableStateOf(!settings.paired) }
     LazyColumn(contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 14.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
@@ -209,6 +231,14 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
             Eyebrow("ТВОЙ ГОЛОС. ТВОЙ ПОМОЩНИК.")
             Text(if (settings.paired) "Маленький стик.\nБольшие идеи." else "Начнём\nс подключения.",
                 style = MaterialTheme.typography.headlineLarge, modifier = Modifier.padding(top = 9.dp, bottom = 4.dp))
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilterChip(selected = bluetoothMode, onClick = { vm.selectTransport(LinkTransport.BLUETOOTH) },
+                    enabled = !processing && operation == null, label = { Text("Bluetooth") }, modifier = Modifier.weight(1f))
+                FilterChip(selected = !bluetoothMode, onClick = { vm.selectTransport(LinkTransport.WIFI) },
+                    enabled = !processing && operation == null, label = { Text("Wi-Fi") }, modifier = Modifier.weight(1f))
+            }
         }
         item {
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
@@ -219,19 +249,21 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
                     Icon(Icons.Rounded.Sensors, null, tint = Lime, modifier = Modifier.size(22.dp))
                 }
                 Waveform(processing, Modifier.fillMaxWidth().height(104.dp).padding(vertical = 16.dp))
-                Text(if (processing) bridge.activeJob!!.status.label else if (connected) "Можно говорить" else if (bridge.running) "Включи точку доступа" else "Телефон — на подхвате",
+                Text(if (processing) bridge.activeJob!!.status.label else if (connected) "Можно говорить" else if (bridge.running && bluetoothMode) "Подключаем стик" else if (bridge.running) "Включи точку доступа" else "Телефон — на подхвате",
                     style = MaterialTheme.typography.titleLarge)
-                Text(if (processing) "Запись со стика обрабатывается на телефоне" else if (connected) "Зажми M5 на стике. Говори. Отпусти." else if (bridge.running) "Стик ищет сохранённую сеть каждые 10 секунд" else "Включи связь, чтобы принимать записи со стика",
+                Text(if (processing) "Запись со стика обрабатывается на телефоне" else if (connected) "Зажми M5 на стике. Говори. Отпусти." else if (bridge.running && bluetoothMode) bridge.linkStatus else if (bridge.running) "Стик ищет сохранённую сеть каждые 10 секунд" else if (bluetoothMode && settings.bluetoothAddress.isBlank()) "Выбери сопряжённый стик ниже" else "Включи связь, чтобы принимать записи со стика",
                     color = Muted, fontSize = 13.sp, lineHeight = 19.sp, modifier = Modifier.padding(top = 7.dp, bottom = 20.dp))
                 Button(onClick = if (bridge.running) vm::stop else onStart, modifier = Modifier.fillMaxWidth().height(52.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = if (bridge.running) Raised else Lime, contentColor = if (bridge.running) Cream else Ink),
-                    shape = RoundedCornerShape(17.dp), enabled = operation == null) {
+                    shape = RoundedCornerShape(17.dp), enabled = operation == null && (bridge.running || !bluetoothMode || settings.bluetoothAddress.isNotBlank())) {
                     Icon(if (bridge.running) Icons.Rounded.Stop else Icons.Rounded.PlayArrow, null, modifier = Modifier.size(21.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(if (bridge.running) "Остановить связь" else "Включить связь")
                 }
             }
         }
+        if (bluetoothMode) item { NoticeCard("Стик → Bluetooth → телефон. API-запросы идут через сеть телефона, включая VPN. Точка доступа не нужна.", Icons.Rounded.Sensors, Lime) }
+        else item { NoticeCard("Если API нужен через VPN, выбери Bluetooth. Wi-Fi режим требует доступа к локальной сети телефона.", Icons.Rounded.Wifi, Warm) }
         if (bridge.error != null) item { NoticeCard(bridge.error!!, Icons.Rounded.ErrorOutline, Danger) }
         if (!modelReady && settings.recognitionMode == RecognitionMode.OFFLINE) item {
             SurfaceCard {
@@ -257,17 +289,19 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
                     Icon(Icons.Rounded.WifiTethering, null, tint = Lime)
                     Column(Modifier.weight(1f).padding(horizontal = 13.dp)) {
                         Text(if (settings.paired) "Подключение стика" else "Первая настройка", fontWeight = FontWeight.SemiBold)
-                        Text(if (settings.paired) settings.hotspotSsid else "Три шага — и готово", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                        Text(if (bluetoothMode) (settings.bluetoothAddress.ifBlank { "Сопряжение по Bluetooth" }) else if (settings.paired) settings.hotspotSsid else "Три шага — и готово", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
                     }
                     Icon(if (setupOpen) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, "Настройка", tint = Muted)
                 }
                 AnimatedVisibility(setupOpen) {
-                    SetupContent(settings, operation, stick, vm, openWifi = { openSettings(context, Settings.ACTION_WIFI_SETTINGS, vm) },
+                    if (bluetoothMode) BluetoothSetupContent(settings, operation, bridge.running, processing, vm,
+                        onRefresh = onRefreshBluetooth, openBluetooth = { openSettings(context, Settings.ACTION_BLUETOOTH_SETTINGS, vm) })
+                    else SetupContent(settings, operation, stick, vm, openWifi = { openSettings(context, Settings.ACTION_WIFI_SETTINGS, vm) },
                         openHotspot = { openSettings(context, "android.settings.TETHER_SETTINGS", vm) })
                 }
             }
         }
-        if (bridge.running) item {
+        if (bridge.running && !bluetoothMode) item {
             TextButton(onClick = { openSettings(context, "android.settings.TETHER_SETTINGS", vm) }, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Rounded.WifiTethering, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(7.dp)); Text("Открыть настройки точки доступа")
             }
@@ -283,6 +317,38 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
             }
         }
         item { Text("Настройки — здесь. Запись и ответы — на стике.", color = Muted, fontSize = 12.sp, modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) }
+    }
+}
+
+@Composable
+private fun BluetoothSetupContent(settings: AppSettings, operation: String?, running: Boolean, processing: Boolean,
+                                  vm: HelperViewModel, onRefresh: () -> Unit, openBluetooth: () -> Unit) {
+    val devices by vm.bluetoothDevices.collectAsStateWithLifecycle()
+    val checked by vm.bluetoothChecked.collectAsStateWithLifecycle()
+    Column(Modifier.padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
+        SetupStep("01", "Сопряги телефон и стик", "Удерживай B 5 секунд: на стике откроется настройка Bluetooth. Открой Bluetooth телефона и выбери HelperMic. Сравни шестизначный код на обоих экранах; на стике M5 подтверждает, B отклоняет.")
+        OutlinedButton(onClick = openBluetooth, modifier = Modifier.fillMaxWidth()) { Text("Bluetooth телефона") }
+        HorizontalDivider(color = Outline)
+        SetupStep("02", "Выбери сопряжённый стик", "Вернись сюда и обнови список. Приложение использует уже сопряжённые устройства; поиск и доступ к местоположению ему не нужны.")
+        OutlinedButton(onClick = onRefresh, enabled = operation == null, modifier = Modifier.fillMaxWidth()) { Text("Обновить список устройств") }
+        if (checked && devices.isEmpty()) Text("Сопряжённых устройств пока нет. Заверши первый шаг и обнови список.", color = Warm, fontSize = 12.sp, lineHeight = 18.sp)
+        devices.forEach { device ->
+            val selected = settings.bluetoothAddress == device.address
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(if (selected) Raised else Panel)
+                .clickable(enabled = operation == null && !processing) { vm.selectBluetoothDevice(device.address) }.padding(11.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = selected, onClick = { vm.selectBluetoothDevice(device.address) }, enabled = operation == null && !processing)
+                Column(Modifier.weight(1f).padding(start = 8.dp)) {
+                    Text(device.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Text(device.address, color = Muted, fontSize = 11.sp)
+                }
+            }
+        }
+        if (settings.bluetoothAddress.isNotBlank() && devices.none { it.address == settings.bluetoothAddress })
+            Text("Сохранённый стик: ${settings.bluetoothAddress}", color = Muted, fontSize = 12.sp)
+        HorizontalDivider(color = Outline)
+        SetupStep("03", "Включи связь", "Нажми «Включить связь» выше. После первого подтверждённого подключения стик запомнит телефон. При обрыве приложение повторяет подключение каждые 10 секунд; повторно отправлять запись оно не будет.")
+        Text(if (running) "Связь работает в фоне. VPN и раздачу интернета для Bluetooth настраивать не требуется." else "VPN остаётся включённым для API. В HelperMic не нужно исключать приложение из VPN.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
     }
 }
 

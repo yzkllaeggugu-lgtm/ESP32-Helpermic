@@ -41,6 +41,8 @@ internal class SettingsStore(context: Context) {
         val json = JSONObject().apply {
             put("version", 1)
             put("pairingToken", pairingToken)
+            put("linkTransport", settings.linkTransport.name)
+            put("bluetoothAddress", settings.bluetoothAddress)
             put("hotspotSsid", settings.hotspotSsid)
             put("hotspotPassword", settings.hotspotPassword)
             put("apiBaseUrl", settings.apiBaseUrl)
@@ -61,6 +63,10 @@ internal class SettingsStore(context: Context) {
     }
 
     private fun decodeSettings(json: JSONObject) = AppSettings(
+        // Existing Wi-Fi installations retain their selected transport after an update.
+        linkTransport = runCatching { LinkTransport.valueOf(json.optString("linkTransport",
+            if (json.optBoolean("paired", false)) "WIFI" else "BLUETOOTH")) }.getOrDefault(LinkTransport.BLUETOOTH),
+        bluetoothAddress = json.optString("bluetoothAddress"),
         hotspotSsid = json.optString("hotspotSsid"),
         hotspotPassword = json.optString("hotspotPassword"),
         apiBaseUrl = json.optString("apiBaseUrl"),

@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import io.helpermic.companion.asr.ModelRepository
 import io.helpermic.companion.core.CompanionManager
 import io.helpermic.companion.data.AppSettings
+import io.helpermic.companion.data.BondedStick
+import io.helpermic.companion.data.LinkTransport
 import io.helpermic.companion.net.SetupConnectionException
 import io.helpermic.companion.net.SetupConnectionProblem
 import kotlinx.coroutines.CancellationException
@@ -36,11 +38,29 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
     val stick = _stick.asStateFlow()
     private val _setupProblem = MutableStateFlow<SetupConnectionProblem?>(null)
     val setupProblem = _setupProblem.asStateFlow()
+    private val _bluetoothDevices = MutableStateFlow<List<BondedStick>>(emptyList())
+    val bluetoothDevices = _bluetoothDevices.asStateFlow()
+    private val _bluetoothChecked = MutableStateFlow(false)
+    val bluetoothChecked = _bluetoothChecked.asStateFlow()
     private var downloadJob: Job? = null
 
     fun announce(message: String) { _notice.tryEmit(message) }
     fun start() = operation("Включаем связь…") { manager.start() }
     fun stop() { manager.stop() }
+    fun selectTransport(transport: LinkTransport) = operation("Меняем подключение…") {
+        manager.saveSettings(settings.value.copy(linkTransport = transport))
+        _setupProblem.value = null
+        _stick.value = null
+    }
+    fun refreshBluetoothDevices() = operation("Читаем сопряжённые устройства…") {
+        _bluetoothDevices.value = manager.bondedBluetoothDevices()
+        _bluetoothChecked.value = true
+        if (_bluetoothDevices.value.isEmpty()) announce("Сначала выполни сопряжение в настройках Bluetooth телефона")
+    }
+    fun selectBluetoothDevice(address: String) = operation("Сохраняем выбранный стик…") {
+        manager.selectBluetoothDevice(address)
+        announce("Стик выбран. Теперь включи связь")
+    }
     fun inspect() = operation("Ищем HelperMic…") {
         _setupProblem.value = null
         _stick.value = null

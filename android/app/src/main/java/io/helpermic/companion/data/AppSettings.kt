@@ -1,9 +1,12 @@
 package io.helpermic.companion.data
 
 enum class RecognitionMode { OFFLINE, API }
+enum class LinkTransport { BLUETOOTH, WIFI }
 
 /** Values edited on the phone. API credentials are never sent to the stick. */
 data class AppSettings(
+    val linkTransport: LinkTransport = LinkTransport.BLUETOOTH,
+    val bluetoothAddress: String = "",
     val hotspotSsid: String = "",
     val hotspotPassword: String = "",
     val apiBaseUrl: String = "",
@@ -42,6 +45,7 @@ data class VoiceJob(
 data class BridgeState(
     val running: Boolean = false,
     val phase: String = "Связь выключена",
+    val linkStatus: String = "Связь выключена",
     val lastDeviceSeenAt: Long = 0,
     val activeJob: VoiceJob? = null,
     val history: List<VoiceJob> = emptyList(),
@@ -49,3 +53,5 @@ data class BridgeState(
 )
 
 data class StickInfo(val protocol: Int, val device: String, val version: String)
+
+data class BondedStick(val name: String, val address: String)

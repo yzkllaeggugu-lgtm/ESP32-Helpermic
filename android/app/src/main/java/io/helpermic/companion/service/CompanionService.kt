@@ -39,7 +39,7 @@ class CompanionService : Service() {
             scope.launch {
                 manager.bridge.collect { state ->
                     if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
-                        notifications.notify(NOTIFICATION_ID, notification(state.activeJob?.takeIf { !it.status.finished }?.status?.label ?: state.phase))
+                        notifications.notify(NOTIFICATION_ID, notification(state.activeJob?.takeIf { !it.status.finished }?.status?.label ?: state.linkStatus))
                     }
                 }
             }
@@ -60,7 +60,7 @@ class CompanionService : Service() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                manager.reportServiceError("Не удалось открыть порт 8765: ${e.message?.take(180) ?: "ошибка сети"}")
+                manager.reportServiceError("Не удалось включить связь: ${e.message?.take(180) ?: "ошибка подключения"}")
                 stopSelf()
             }
         }

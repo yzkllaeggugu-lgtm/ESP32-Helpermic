@@ -41,8 +41,10 @@ assert full[0x1000] == 0xE9, "Missing ESP32 bootloader"
     f"HelperMic-{VERSION}-full.bin: complete image; flash at 0x0000.\n"
     f"HelperMic-{VERSION}.bin: application only; flash at 0x10000, keep existing huge_app partition table.\n"
     "The complete image overwrites the NVS area: pair the stick again after flashing it.\n"
-    "For an application-only update, leave erase-all OFF to preserve saved Wi-Fi settings.\n"
-    "Hold B for 5 seconds to enter app setup. See README.md for Android onboarding.\n",
+    "For an application-only update, leave erase-all OFF to preserve settings and pairing.\n"
+    "Hold B for 5 seconds for Bluetooth setup; short B switches Bluetooth / Wi-Fi setup.\n"
+    "Bluetooth numeric comparison: M5 accepts, B rejects. Compare the code on both devices.\n"
+    "Use Android app 0.4.2+ for Bluetooth. See README.md for onboarding.\n",
     encoding="utf-8",
 )
 print(f"Application: {len(app):,} bytes; complete flash: {len(full):,} bytes")
