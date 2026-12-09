@@ -1,18 +1,32 @@
+#include <cmath>
 #include <M5Unified.h>
 #include <esp_heap_caps.h>
 constexpr size_t RATE=16000, LIMIT=RATE*30, CHUNK=320;
 int16_t* audio=nullptr;
 size_t used=0;
 bool recording=false, playing=false;
+M5Canvas ui(&M5.Display);
+float level=0;
 void screen(const char* title){
- M5.Display.fillScreen(TFT_BLACK);
- M5.Display.setCursor(6,8);
- M5.Display.setTextColor(TFT_WHITE);
- M5.Display.setTextSize(2);
- M5.Display.println(title);
- M5.Display.printf("%.1f / 30 s\n", double(used)/RATE);
- M5.Display.setTextSize(1);
- M5.Display.println("A: hold to record\nB: play last recording");
+ const uint16_t bg=0x0841, muted=0x94B2, accent=recording?0xFA49:0x2DDA;
+ ui.fillSprite(bg);
+ ui.setTextSize(1);
+ ui.setTextColor(muted);
+ ui.setCursor(10,8);ui.print("HELPERMIC");
+ ui.setCursor(188,8);ui.printf("%d%%",int(M5.Power.getBatteryLevel()));
+ ui.drawFastHLine(10,22,220,0x3186);
+ ui.fillCircle(15,35,4,accent);
+ ui.setTextColor(TFT_WHITE);ui.setCursor(25,31);ui.print(title);
+ ui.setTextSize(2);ui.setCursor(10,47);ui.printf("%04.1f / 30s",double(used)/RATE);
+ for(int i=0;i<36;i++){
+  int h=recording?2+int(level*(0.25f+0.75f*abs(sinf(i*0.7f+millis()*0.008f)))):2;
+  ui.fillRoundRect(12+i*6,84-h/2,3,h,1,accent);
+ }
+ ui.fillRoundRect(10,103,220,5,2,0x3186);
+ int w=int(220.0*used/LIMIT);if(w>0)ui.fillRoundRect(10,103,w,5,2,accent);
+ ui.setTextSize(1);ui.setTextColor(muted);ui.setCursor(10,119);
+ ui.print(recording?"Release M5 to save":"M5: record   B: play");
+ ui.pushSprite(0,0);
 }
 void stopRec(){
  recording=false;
@@ -23,6 +37,7 @@ void setup(){
  auto cfg=M5.config();
  M5.begin(cfg);
  M5.Display.setRotation(1);
+ ui.setColorDepth(16);ui.createSprite(240,135);
  M5.Speaker.end();
  audio=(int16_t*)heap_caps_malloc(LIMIT*sizeof(int16_t),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
  screen(audio?"READY":"NO PSRAM");
@@ -44,7 +59,9 @@ void loop(){
   else if(M5.Mic.record(audio+used,CHUNK,RATE)){
    while(M5.Mic.isRecording()){delay(1);}
    used+=CHUNK;
-   if(used%RATE==0)screen("RECORDING");
+   int peak=0;for(size_t i=used-CHUNK;i<used;i++){int v=abs(int(audio[i]));if(v>peak)peak=v;}
+   level=0.65f*level+0.35f*fminf(30.0f,peak/350.0f);
+   if(used%(CHUNK*3)==0)screen("RECORDING");
   }
  }
  if(!recording && !playing && used && M5.BtnB.wasPressed()){
