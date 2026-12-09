@@ -258,7 +258,7 @@ void header(){
   ui.fillSprite(BG);
   ui.setFont(&fonts::Font0);ui.setTextSize(1);
   ui.setTextWrap(false,false);ui.setTextColor(MUTED);
-  ui.setCursor(10,8);ui.print("HELPERMIC 0.3.1");
+  ui.setCursor(10,8);ui.print("HELPERMIC 0.3.2");
   ui.setCursor(122,8);
   ui.setTextColor(WiFi.status()==WL_CONNECTED?0x65CA:MUTED);
   ui.print(WiFi.status()==WL_CONNECTED?"WiFi OK":"WiFi --");
@@ -366,8 +366,8 @@ String configPage(){
   input,select,textarea,button{width:100%;padding:13px;margin-top:7px;border-radius:10px;border:1px solid #354354;background:#101722;color:#eef3fb;font:inherit}input:focus,textarea:focus{outline:2px solid #5ca7ff}button{background:#287bde;border:0;font-weight:650;cursor:pointer}.nav{display:flex;gap:10px;margin-top:18px}.back{background:#202b3b}details{margin-top:20px;color:#aab8cf;font-size:13px}summary{cursor:pointer}small{display:block;margin-top:8px}.check{display:flex;align-items:center;gap:10px}.check input{width:auto;margin:0}
   </style></head><body><div class="brand">HELPERMIC / SETUP</div><div class="counter" id="counter">Шаг 1 из 3</div><div class="progress"><i class="on"></i><i></i><i></i></div><form id="form" method="post" action="/save" novalidate><section><h1>Подключение API</h1><p>Куда отправлять голосовые записи?</p>)HTML";
   h+="<label>API-ключ<input name='k' type='password' maxlength='512' autocomplete='off'"+String(key.length()?"":" required")+" placeholder='"+String(key.length()?"Сохранён; пусто — оставить":"Введите API-ключ")+"'></label>";
-  h+="<label>IP-адрес или URL API<input name='b' maxlength='250' required autocapitalize='none' spellcheck='false' value='"+escapeHtml(base)+"'></label><small>Например, https://api.openai.com/v1 или https://192.168.1.10:8443/v1. Адрес без /v1 дополнится автоматически.</small>";
-  h+="<details><summary>Дополнительные настройки HTTPS</summary><label>Корневой сертификат (PEM)<textarea name='ca' rows='4' maxlength='12000'>"+escapeHtml(extraCA)+"</textarea></label><small>Для собственного сервера с частным CA. Сертификат должен соответствовать адресу сервера.</small></details>";
+  h+="<label>IP-адрес или URL API<input name='b' maxlength='250' required autocapitalize='none' spellcheck='false' value='"+escapeHtml(base)+"'></label><small>Например, https://api.openai.com/v1 или http://192.168.1.10:8000/v1. Поддерживаются HTTP и HTTPS. Если указать только IP или домен, по умолчанию используется HTTPS. Для HTTP введи http:// явно.</small>";
+  h+="<small>HTTP не шифрует ключ и голосовые записи. Используй его только в доверенной локальной сети.</small><details><summary>Дополнительные настройки HTTPS</summary><label>Корневой сертификат (PEM)<textarea name='ca' rows='4' maxlength='12000'>"+escapeHtml(extraCA)+"</textarea></label><small>Для собственного сервера с частным CA. Сертификат должен соответствовать адресу сервера.</small></details>";
   h+=R"HTML(</section><section hidden><h1>Модель API</h1><p>Укажи название модели распознавания речи.</p>)HTML";
   h+="<label>Модель распознавания<input name='t' maxlength='100' required autocapitalize='none' spellcheck='false' value='"+escapeHtml(stt)+"'></label><small>Например: whisper-1 или gpt-4o-mini-transcribe, если провайдер их поддерживает.</small>";
   h+="<details><summary>Ответы нейросети (необязательно)</summary><label>Режим<select name='ai' id='ai'><option value='0'"+String(answerAI?"":" selected")+">Только распознавание</option><option value='1'"+String(answerAI?" selected":"")+">Распознавание + ответ ИИ</option></select></label><label>Модель ответов<input name='m' maxlength='100' value='"+escapeHtml(chatModel)+"'></label><small>Для ответов используется тот же API-адрес и ключ.</small></details>";
@@ -394,12 +394,15 @@ void startPortal(){
     if(b.indexOf("://")<0&&b.length())b="https://"+b;
     while(b.endsWith("/"))b.remove(b.length()-1);
     if(b.endsWith("/audio/transcriptions"))b.remove(b.length()-String("/audio/transcriptions").length());
-    int hostEnd=b.indexOf('/',8);
-    if(hostEnd<0&&b.startsWith("https://"))b+="/v1";
+    bool secure=b.startsWith("https://"), plain=b.startsWith("http://");
+    int schemeLen=secure?8:7;
+    int hostEnd=b.indexOf('/',schemeLen);
+    String host=hostEnd<0?b.substring(schemeLen):b.substring(schemeLen,hostEnd);
+    if(hostEnd<0&&(secure||plain))b+="/v1";
     if(!k.length())k=key;if(!p.length()&&s==ssid)p=password;
     bool ai=portal.arg("ai")=="1";
-    if(!s.length()||s.length()>32||p.length()>63||(p.length()&&p.length()<8)||!b.startsWith("https://")||b.length()>250||b.indexOf('@')>=0||!oneLine(b)||!k.length()||k.length()>512||!oneLine(k)||!t.length()||t.length()>100||!oneLine(t)||(ai&&!m.length())||m.length()>100||!oneLine(m)||ca.length()>12000){
-      portal.send(400,"text/plain; charset=utf-8","Invalid settings. Check SSID, password, HTTPS URL, key and model.");return;
+    if(!s.length()||s.length()>32||p.length()>63||(p.length()&&p.length()<8)||(!secure&&!plain)||!host.length()||b.indexOf(' ')>=0||b.indexOf('?')>=0||b.indexOf('#')>=0||b.length()>250||b.indexOf('@')>=0||!oneLine(b)||!k.length()||k.length()>512||!oneLine(k)||!t.length()||t.length()>100||!oneLine(t)||(ai&&!m.length())||m.length()>100||!oneLine(m)||ca.length()>12000){
+      portal.send(400,"text/plain; charset=utf-8","Invalid settings. Check SSID, password, HTTP/HTTPS URL, key and model.");return;
     }
     prefs.putString("ssid",s);prefs.putString("pass",p);prefs.putString("base",b);prefs.putString("key",k);
     prefs.putString("stt",t);prefs.putString("chat",m);prefs.putBool("ai",ai);prefs.putString("ca",ca);
@@ -428,18 +431,27 @@ void wav(uint8_t* h,uint32_t bytes){
 }
 bool request(const char* route,const String& contentType,uint8_t* data,size_t n,String& response){
   if(!connectWiFi(15000)){error("Wi-Fi offline. Enable your phone hotspot or hold B to configure.");return false;}
-  if(time(nullptr)<1700000000){
+  const bool secure=base.startsWith("https://");
+  if(!secure&&!base.startsWith("http://")){error("Invalid API protocol");return false;}
+  if(secure&&time(nullptr)<1700000000){
     working("CONNECTING","Syncing secure clock");
     configTime(0,0,"pool.ntp.org","time.google.com");uint32_t t=millis();
     while(time(nullptr)<1700000000&&millis()-t<12000){delay(100);if(millis()-lastDraw>100)draw();}
     if(time(nullptr)<1700000000){error("Clock sync failed. Check internet and NTP access.");return false;}
   }
-  WiFiClientSecure client;
-  String roots=String(ROOTS)+"\n"+extraCA;
-  client.setCACert(roots.c_str());client.setHandshakeTimeout(20);
+  WiFiClient plainClient;
+  WiFiClientSecure tlsClient;
+  String roots;
+  if(secure){
+    roots=String(ROOTS)+"\n"+extraCA;
+    tlsClient.setCACert(roots.c_str());tlsClient.setHandshakeTimeout(20);
+  }
+  WiFiClient& client=secure?static_cast<WiFiClient&>(tlsClient):plainClient;
   HTTPClient http;http.setConnectTimeout(15000);http.setTimeout(60000);
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
   if(!http.begin(client,base+route)){error("Invalid API URL");return false;}
-  http.addHeader("Authorization","Bearer "+key);http.addHeader("Content-Type",contentType);
+  if(key.length())http.addHeader("Authorization","Bearer "+key);
+  http.addHeader("Content-Type",contentType);
   int status=http.POST(data,n);
   if(status>0)response=http.getString();
   http.end();
@@ -447,7 +459,7 @@ bool request(const char* route,const String& contentType,uint8_t* data,size_t n,
     String detail;
     if(status>0){JsonDocument j;if(!deserializeJson(j,response))detail=j["error"]["message"]|"";}
     else detail=HTTPClient::errorToString(status);
-    if(!detail.length())detail="Check API URL, TLS certificate, key and model.";
+    if(!detail.length())detail=secure?"Check API URL, TLS certificate, key and model.":"Check API URL, server, key and model.";
     showResult("API ERROR",String("HTTP ")+status+"\n"+detail);return false;
   }
   return true;
