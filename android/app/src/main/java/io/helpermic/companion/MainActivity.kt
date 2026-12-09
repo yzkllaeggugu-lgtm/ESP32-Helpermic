@@ -3,6 +3,9 @@ package io.helpermic.companion
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.media.MediaPlayer
+import android.media.AudioAttributes
+import io.helpermic.companion.core.RecordedAudio
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -118,6 +121,8 @@ private fun HelperApp(vm: HelperViewModel) {
     val download by vm.download.collectAsStateWithLifecycle()
     val revision by vm.modelRevision.collectAsStateWithLifecycle()
     val stick by vm.stick.collectAsStateWithLifecycle()
+    val audioFiles by vm.savedAudio.collectAsStateWithLifecycle()
+    val diagnosticLines by vm.diagnosticEvents.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var showHelp by rememberSaveable { mutableStateOf(false) }
     var importId by rememberSaveable { mutableStateOf("base-q5_1") }
@@ -126,6 +131,13 @@ private fun HelperApp(vm: HelperViewModel) {
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { vm.start() }
     val importFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.importModel(importId, uri)
+    }
+    var exportWavId by rememberSaveable { mutableStateOf("") }
+    val exportWav = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
+        if (uri != null && exportWavId.isNotBlank()) vm.exportAudio(exportWavId, uri)
+    }
+    val exportLogs = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) vm.exportDiagnostics(uri)
     }
     fun startWithNotification() {
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
@@ -192,7 +204,13 @@ private fun HelperApp(vm: HelperViewModel) {
                         importId = id; importFile.launch(arrayOf("application/octet-stream", "*/*"))
                     })
                     Tab.API -> ApiScreen(settings, operation, vm)
-                    Tab.HISTORY -> HistoryScreen(bridge.history, vm::clearHistory)
+                    Tab.HISTORY -> HistoryScreen(bridge.history, audioFiles, diagnosticLines, vm,
+                        onSaveWav = { id ->
+                            exportWavId = id
+                            exportWav.launch("helpermic-$id.wav")
+                        }, onExportLogs = {
+                            exportLogs.launch("helpermic-diagnostics.txt")
+                        })
                 }
             }
         }
@@ -549,30 +567,106 @@ private fun ApiScreen(settings: AppSettings, operation: String?, vm: HelperViewM
 }
 
 @Composable
-private fun HistoryScreen(history: List<VoiceJob>, clear: () -> Unit) {
+private fun HistoryScreen(
+    history: List<VoiceJob>,
+    audio: List<RecordedAudio>,
+    diagnostics: List<String>,
+    vm: HelperViewModel,
+    onSaveWav: (String) -> Unit,
+    onExportLogs: () -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var confirm by remember { mutableStateOf(false) }
+    var confirmAudio by remember { mutableStateOf(false) }
+    var playingId by remember { mutableStateOf<String?>(null) }
+    val player = remember { MediaPlayer() }
+    DisposableEffect(player) {
+        onDispose { runCatching { player.release() } }
+    }
+    fun play(id: String) {
+        try {
+            player.reset()
+            player.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            player.setDataSource(vm.diagnostics.file(id).absolutePath)
+            player.prepare()
+            player.setOnCompletionListener { playingId = null }
+            player.start()
+            playingId = id
+        } catch (_: Exception) {
+            playingId = null
+            vm.announce("Не удалось воспроизвести WAV")
+        }
+    }
     LazyColumn(contentPadding = PaddingValues(22.dp, 14.dp, 22.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
-            Eyebrow("ЗАПИСИ ЭТОГО СЕАНСА")
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 9.dp)) {
-                Text("История голоса.", style = MaterialTheme.typography.headlineLarge, modifier = Modifier.weight(1f))
-                if (history.isNotEmpty()) IconButton(onClick = { confirm = true }) { Icon(Icons.Rounded.DeleteOutline, "Очистить историю", tint = Muted) }
-            }
-            Text("Тексты доступны, пока приложение работает. Аудиозаписи не сохраняются.", color = Muted, fontSize = 13.sp, lineHeight = 20.sp, modifier = Modifier.padding(top = 12.dp))
+            Eyebrow("ЗВУК И ДИАГНОСТИКА")
+            Text("Записи и логи.", style = MaterialTheme.typography.headlineLarge, modifier = Modifier.padding(top = 9.dp))
+            Text("WAV сохраняются в памяти приложения автоматически после получения со стика. До 30 последних записей. Распознавание выполняется на телефоне. Диагностика не содержит сам звук, текст речи и API-ключи.",
+                color = Muted, fontSize = 13.sp, lineHeight = 20.sp, modifier = Modifier.padding(top = 12.dp))
         }
-        if (history.isEmpty()) item {
-            Column(Modifier.fillMaxWidth().padding(vertical = 52.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(Icons.Rounded.GraphicEq, null, tint = Lime.copy(alpha = 0.6f), modifier = Modifier.size(56.dp))
-                Text("Здесь пока тихо", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 20.dp))
-                Text("Сделай первую запись на стике", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 7.dp))
+        item {
+            SurfaceCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Mic, null, tint = Lime)
+                    Text("Сохранённые WAV · ${audio.size}", modifier = Modifier.weight(1f).padding(start = 11.dp), fontWeight = FontWeight.SemiBold)
+                    if (audio.isNotEmpty()) TextButton(onClick = { confirmAudio = true }) { Text("Удалить все") }
+                }
+                if (audio.isEmpty()) Text("Здесь появятся записи, пришедшие со стика.", color = Muted, fontSize = 13.sp)
             }
         }
+        items(audio, key = { "wav-${it.id}" }) { file ->
+            SurfaceCard {
+                Text(SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.ROOT).format(Date(file.timestamp)), color = Cream, fontWeight = FontWeight.Medium)
+                Text("${"%.2f".format(Locale.ROOT, file.seconds)} с · ${file.bytes / 1024} КБ · WAV 16 кГц", color = Muted, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    TextButton(onClick = {
+                        if (playingId == file.id) { player.stop(); playingId = null } else play(file.id)
+                    }) { Text(if (playingId == file.id) "Стоп" else "Слушать") }
+                    TextButton(onClick = { onSaveWav(file.id) }) { Text("Сохранить") }
+                    TextButton(onClick = {
+                        if (playingId == file.id) { player.stop(); playingId = null }
+                        vm.deleteAudio(file.id)
+                    }) { Text("Удалить", color = Danger) }
+                }
+            }
+        }
+        item {
+            SurfaceCard {
+                Text("Журнал обработки", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                Text("Этапы Bluetooth, приём WAV, проверка и загрузка Whisper, распознавание, запрос к ИИ и ошибки. По времени между записями можно определить зависший этап.",
+                    color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    TextButton(onClick = onExportLogs) { Text("Экспорт .txt") }
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(vm.diagnostics.exportText())); vm.announce("Журнал скопирован") }) { Text("Копировать") }
+                    TextButton(onClick = vm::clearDiagnostics) { Text("Очистить") }
+                }
+                if (diagnostics.isEmpty()) Text("Пока нет событий.", fontSize = 12.sp, color = Muted)
+                else SelectionContainer {
+                    Text(diagnostics.takeLast(65).asReversed().joinToString("\n"),
+                        fontSize = 10.sp, lineHeight = 16.sp, color = Muted)
+                }
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("История ответов", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                if (history.isNotEmpty()) TextButton(onClick = { confirm = true }) { Text("Очистить тексты") }
+            }
+        }
+        if (history.isEmpty()) item { Text("Текстов пока нет.", color = Muted, fontSize = 13.sp) }
         items(history, key = { it.id }) { JobCard(it) }
     }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Очистить историю?") },
-        text = { Text("Тексты завершённых записей этого сеанса будут удалены с телефона.") },
-        confirmButton = { TextButton(onClick = { clear(); confirm = false }) { Text("Очистить") } },
+        text = { Text("Тексты завершённых записей этого сеанса будут удалены. WAV и журнал останутся.") },
+        confirmButton = { TextButton(onClick = { vm.clearHistory(); confirm = false }) { Text("Очистить") } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } })
+    if (confirmAudio) AlertDialog(onDismissRequest = { confirmAudio = false }, title = { Text("Удалить сохранённые WAV?") },
+        text = { Text("Все сохранённые в приложении звуковые файлы будут удалены без возможности восстановления.") },
+        confirmButton = { TextButton(onClick = { vm.clearAudio(); confirmAudio = false }) { Text("Удалить") } },
+        dismissButton = { TextButton(onClick = { confirmAudio = false }) { Text("Отмена") } })
 }
 
 @Composable

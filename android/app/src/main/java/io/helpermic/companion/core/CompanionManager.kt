@@ -3,6 +3,7 @@ package io.helpermic.companion.core
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
+import android.os.SystemClock
 import io.helpermic.companion.BuildConfig
 import io.helpermic.companion.asr.ModelRepository
 import io.helpermic.companion.asr.OfflineRecognizer
@@ -49,6 +50,7 @@ class CompanionManager private constructor(context: Context) {
     private val store = SettingsStore(app)
     private val modelRepository = ModelRepository(app)
     private val recognizer = OfflineRecognizer(app)
+    val diagnostics = DiagnosticStore(app)
     private val api = OpenAiClient()
     private val provisioner = DeviceProvisioner(app)
     private val workScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -190,8 +192,13 @@ class CompanionManager private constructor(context: Context) {
                     handler = { dispatchFromLink(it, epoch) },
                     onState = { connected, message, error ->
                         synchronized(serverMonitor) {
-                            if (bluetooth === created) _bridge.update { it.copy(linkStatus = message, phase = message,
-                                lastDeviceSeenAt = if (connected) System.currentTimeMillis() else 0, error = error) }
+                            if (bluetooth === created) {
+                                if (_bridge.value.linkStatus != message || _bridge.value.error != error)
+                                    diagnostics.event("BLUETOOTH", if (connected) "Link authenticated" else "Connection state changed; errorType=" +
+                                        (if (error == null) "none" else "connection"))
+                                _bridge.update { it.copy(linkStatus = message, phase = message,
+                                    lastDeviceSeenAt = if (connected) System.currentTimeMillis() else 0, error = error) }
+                            }
                         }
                     },
                     onAuthenticated = {
@@ -206,6 +213,7 @@ class CompanionManager private constructor(context: Context) {
                     })
                 bluetooth = created
                 _bridge.update { it.copy(running = true, linkStatus = "Подключаю Bluetooth…", phase = "Подключаю Bluetooth…", error = null, lastDeviceSeenAt = 0) }
+                diagnostics.event("LINK", "Starting Bluetooth foreground link")
                 created.start()
                 return@synchronized
             }
@@ -213,6 +221,7 @@ class CompanionManager private constructor(context: Context) {
                 onFailure = ::reportServiceError)
             try {
                 created.start()
+                diagnostics.event("LINK", "Wi-Fi listener started")
                 server = created
                 _bridge.update { it.copy(running = true, linkStatus = "Ожидаю стик по Wi-Fi", phase = "Ожидаю стик", error = null) }
             } catch (e: Exception) {
@@ -223,6 +232,7 @@ class CompanionManager private constructor(context: Context) {
     }
 
     internal fun stopServer() {
+        diagnostics.event("LINK", "Link stopped")
         synchronized(serverMonitor) {
             synchronized(monitor) {
                 // Close the admission gate before cancelling: an already-read HTTP request
@@ -289,7 +299,8 @@ class CompanionManager private constructor(context: Context) {
         if (request.method == "POST" && request.path == "/v1/jobs") {
             try {
                 if (!_bridge.value.running) return response(503, JSONObject().put("error", "Связь выключена"))
-                WavValidator.validate(request.body)
+                val pcm = WavValidator.validate(request.body)
+                diagnostics.event("WAV_RX", "Received valid PCM16 mono 16kHz; bytes=${request.body.size}; samples=${pcm.samples}")
                 val config = _settings.value
                 readinessError(config)?.let { return response(503, JSONObject().put("error", it)) }
                 val id = enqueue(config, request.body, null, manual = false)
@@ -328,6 +339,7 @@ class CompanionManager private constructor(context: Context) {
             val id = UUID.randomUUID().toString().replace("-", "")
             job = VoiceJob(id, System.currentTimeMillis())
             jobs[id] = job
+            diagnostics.event("JOB", "Queued job=${id.take(8)}; audioBytes=${wav?.size ?: 0}; offlineModel=${config.offlineModelId}; mode=${config.recognitionMode}")
             _bridge.update { it.copy(activeJob = job, phase = job.status.label, error = null) }
             worker = workScope.launch(start = CoroutineStart.LAZY) { process(job.id, config, wav, text, manual) }
             activeWorker = worker
@@ -338,32 +350,54 @@ class CompanionManager private constructor(context: Context) {
     }
 
     private suspend fun process(id: String, config: AppSettings, wav: ByteArray?, text: String?, manual: Boolean) {
+        val beganAt = SystemClock.elapsedRealtime()
+        fun trace(stage: String, detail: String = "") {
+            diagnostics.event(stage, "job=${id.take(8)} elapsed=${SystemClock.elapsedRealtime() - beganAt}ms ${detail}")
+        }
         val wakeLock = app.getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HelperMic:voice-job").apply { setReferenceCounted(false) }
         try {
             wakeLock.acquire(300_000)
+            trace("PROCESS_START", "wakeLock acquired")
+            if (wav != null) {
+                try {
+                    val saved = diagnostics.save(id, wav)
+                    trace("WAV_SAVED", "bytes=${saved.bytes}; duration=${"%.2f".format(java.util.Locale.ROOT, saved.seconds)}s")
+                } catch (e: Exception) {
+                    trace("SAVE_FAILED", "type=${e.javaClass.simpleName}")
+                }
+            }
             withTimeout(270_000) {
                 val transcript = if (wav != null) {
                     updateJob(id) { it.copy(status = JobStatus.TRANSCRIBING) }
-                    recognize(id, config, wav)
+                    trace("ASR_START", "mode=${config.recognitionMode} model=${config.offlineModelId}")
+                    recognize(id, config, wav) { stage, detail -> trace(stage, detail) }
                 } else text.orEmpty()
                 require(transcript.isNotBlank()) { "Речь не распознана. Поднесите стик ближе и попробуйте ещё раз." }
+                trace("ASR_DONE", "textChars=${transcript.length}")
                 updateJob(id) { it.copy(transcript = clippedUtf8(transcript.trim(), 12_000)) }
                 if (config.chatEnabled) {
                     updateJob(id) { it.copy(status = JobStatus.THINKING) }
+                    trace("API_START", "chat request")
                     val answer = api.chat(transcript, config)
+                    trace("API_DONE", "answerChars=${answer.length}")
                     updateJob(id) { it.copy(status = JobStatus.DONE, answer = clippedUtf8(answer, 24_000)) }
                 } else updateJob(id) { it.copy(status = JobStatus.DONE) }
             }
+            trace("JOB_DONE", "status=ok")
         } catch (_: TimeoutCancellationException) {
+            trace("TIMEOUT", "timeout=270000ms")
             updateJob(id) { it.copy(status = JobStatus.ERROR, error = "Обработка заняла больше 4,5 минут. Попробуйте короткую запись или модель Tiny.") }
         } catch (e: CancellationException) {
+            trace("CANCEL", "cancelled")
             updateJob(id) { it.copy(status = JobStatus.ERROR, error = "Обработка остановлена") }
             throw e
         } catch (e: Exception) {
+            trace("JOB_ERROR", "errorType=${e.javaClass.simpleName}")
             updateJob(id) { it.copy(status = JobStatus.ERROR, error = friendlyError(e)) }
         } finally {
             if (wakeLock.isHeld) wakeLock.release()
+            trace("PROCESS_END")
             synchronized(monitor) {
                 if (manual && jobs[id]?.status?.finished == true && !inbox.contains(id)) inbox.addLast(id)
                 if (_bridge.value.activeJob?.id == id) activeWorker = null
@@ -371,20 +405,26 @@ class CompanionManager private constructor(context: Context) {
         }
     }
 
-    private suspend fun recognize(id: String, config: AppSettings, wav: ByteArray): String {
+    private suspend fun recognize(id: String, config: AppSettings, wav: ByteArray, trace: (String, String) -> Unit): String {
         if (config.recognitionMode == RecognitionMode.API) {
             updateJob(id) { it.copy(recognitionSource = "Speech API") }
+            trace("STT_API", "Sending WAV to configured server")
             try {
-                return api.transcribe(wav, config)
+                val result = api.transcribe(wav, config)
+                trace("STT_API_DONE", "textChars=${result.length}")
+                return result
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                trace("STT_FALLBACK", "reasonType=${e.javaClass.simpleName}")
                 if (!modelRepository.isInstalled(config.offlineModelId)) throw e
                 updateJob(id) { it.copy(warning = "Сервер распознавания недоступен. Использована локальная модель. ${friendlyError(e)}") }
             }
         }
         updateJob(id) { it.copy(recognitionSource = "Whisper · ${config.offlineModelId}") }
-        return recognizer.transcribe(wav, config.offlineModelId)
+        return recognizer.transcribe(wav, config.offlineModelId) { stage ->
+            trace("WHISPER", stage)
+        }
     }
 
     private fun updateJob(id: String, transform: (VoiceJob) -> VoiceJob) = synchronized(monitor) {

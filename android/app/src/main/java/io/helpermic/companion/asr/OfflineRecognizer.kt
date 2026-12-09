@@ -22,7 +22,7 @@ class OfflineRecognizer(context: Context) : AutoCloseable {
     private var nativeHandle = 0L
     private var loadedModel: String? = null
 
-    suspend fun transcribe(wav: ByteArray, modelId: String): String = suspendCancellableCoroutine { continuation ->
+    suspend fun transcribe(wav: ByteArray, modelId: String, onStage: (String) -> Unit = {}): String = suspendCancellableCoroutine { continuation ->
         val cancelled = AtomicBoolean(false)
         continuation.invokeOnCancellation { cancelled.set(true) }
         if (closed.get()) {
@@ -35,24 +35,33 @@ class OfflineRecognizer(context: Context) : AutoCloseable {
                 activeCancellation.set(cancelled)
                 try {
                     check(!closed.get()) { "Распознавание остановлено" }
+                    onStage("WAV decode started")
                     val samples = WavDecoder.decode(wav)
+                    onStage("WAV decoded samples=${samples.size}")
                     // Only exact digital silence is discarded; do not gate quiet/whispered speech by RMS.
                     if (samples.all { it == 0f }) error("Запись пустая: микрофон не передал звук")
+                    onStage("Checking model file")
                     val modelFile = models.verifiedFile(modelId)
+                    onStage("Model verified bytes=${modelFile.length()}")
                     if (cancelled.get()) throw CancellationException("Распознавание отменено")
                     if (loadedModel != modelFile.absolutePath) {
                         releaseNative()
+                        onStage("Loading native model")
                         nativeHandle = NativeWhisper.create(modelFile.absolutePath)
+                        onStage("Native model loaded")
                         check(nativeHandle != 0L) { "Не удалось загрузить модель. Возможно, телефону не хватает памяти" }
                         loadedModel = modelFile.absolutePath
                     }
                     if (cancelled.get()) throw CancellationException("Распознавание отменено")
                     val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+                    onStage("Native inference started threads=${threads}")
                     val result = NativeWhisper.transcribe(nativeHandle, samples, threads, cancelled).trim()
+                    onStage("Native inference completed characters=${result.length}")
                     if (cancelled.get()) throw CancellationException("Распознавание отменено")
                     check(result.isNotBlank()) { "Речь не распознана. Попробуй говорить ближе к микрофону" }
                     if (continuation.isActive) continuation.resume(result)
                 } catch (failure: Throwable) {
+                    onStage("Failure type=${failure.javaClass.simpleName}")
                     if (continuation.isActive) {
                         val error = if (failure is LinkageError) {
                             IllegalStateException("Движок распознавания недоступен для этого процессора", failure)

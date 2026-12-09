@@ -1,5 +1,16 @@
 # HelperMic 0.4.2
 
+## Android 0.5.1: WAV recordings and ASR diagnostic log
+
+The **History** tab now saves validated incoming PCM16 mono 16 kHz WAV files in app-private storage (up to 30 most recent files). Playback, individual export to the Downloads/document picker and deletion are supported. All local files are removed by uninstalling the app; the model selection/API settings are otherwise preserved when upgrading with the matching Android signing certificate. WAV recording retention is enabled by design in this diagnostic build. Recordings are not uploaded anywhere except an optional configured STT service when API mode is enabled. Users should avoid recording others without consent.
+
+The diagnostic journal contains step timings, audio byte counts, selected local model, native load and inference start/end, Bluetooth status transitions, API request markers and error class names, but does **not** contain API keys, raw speech, recognized text or URLs. A user can copy/export the journal, inspect the last 65 entries on screen or clear it. A maximum of 400 entries (100 KB persistent file) are retained.
+
+If the stick remains on **TRANSCRIBING**, open History on the phone and inspect which event is last. `WAV_SAVED` proves that the recording reached the phone; `WHISPER: Native inference started` with no matching completed entry means the local model is still computing (or native inference stalled), rather than a Bluetooth upload issue. The existing overall job timeout is 4.5 minutes; native operations are cooperatively cancellable, not forcibly killed.
+
+For this Android-only fix, keep **M5StickC PLUS2 firmware 0.5.2**. No ESP32 reflashing is needed.
+
+
 ## Bluetooth controller memory startup fix (v0.5.2)
 
 Arduino-ESP32 2.0.17 calls a weak `btInUse()` flag in `initArduino()`, before the application `setup()`. Our direct ESP-IDF Bluetooth controller code did not provide this marker, so Arduino released Bluetooth memory during startup. This makes `esp_bt_controller_init()` fail with `ESP_ERR_INVALID_STATE` (0x0103, `CTRL INIT`). v0.5.2 supplies a strong, C-linkage `btInUse()` returning true. CI now inspects the final ELF with Xtensa `nm` to make sure the application overrides Arduino's weak fallback. 

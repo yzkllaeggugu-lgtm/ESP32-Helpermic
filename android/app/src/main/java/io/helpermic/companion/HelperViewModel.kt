@@ -2,6 +2,8 @@ package io.helpermic.companion
 
 import android.app.Application
 import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.helpermic.companion.asr.ModelRepository
@@ -26,6 +28,9 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
     val settings = manager.settings
     val bridge = manager.bridge
     val models = ModelRepository(application)
+    val diagnostics = manager.diagnostics
+    val savedAudio = diagnostics.audio
+    val diagnosticEvents = diagnostics.events
     private val _operation = MutableStateFlow<String?>(null)
     val operation = _operation.asStateFlow()
     private val _notice = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -109,6 +114,33 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
         announce("Модель удалена")
     }
     fun clearHistory() { manager.clearHistory() }
+    fun deleteAudio(id: String) = operation("Удаляем WAV…") {
+        withContext(Dispatchers.IO) { diagnostics.remove(id) }
+        announce("WAV удалён")
+    }
+    fun clearAudio() = operation("Удаляем записи…") {
+        withContext(Dispatchers.IO) { diagnostics.clearAudio() }
+        announce("Сохранённые WAV удалены")
+    }
+    fun clearDiagnostics() { diagnostics.clearEvents() }
+    fun exportAudio(id: String, uri: Uri) = operation("Экспортируем WAV…") {
+        withContext(Dispatchers.IO) {
+            diagnostics.file(id).inputStream().use { input ->
+                getApplication<Application>().contentResolver.openOutputStream(uri, "w")?.use { output ->
+                    input.copyTo(output)
+                } ?: error("Не удалось создать WAV")
+            }
+        }
+        announce("WAV сохранён")
+    }
+    fun exportDiagnostics(uri: Uri) = operation("Экспортируем журнал…") {
+        withContext(Dispatchers.IO) {
+            getApplication<Application>().contentResolver.openOutputStream(uri, "w")?.use {
+                it.write(diagnostics.exportText().toByteArray(Charsets.UTF_8))
+            } ?: error("Не удалось создать файл журнала")
+        }
+        announce("Журнал экспортирован")
+    }
 
     private fun modelOperation(id: String, action: suspend () -> Unit) {
         if (downloadJob?.isActive == true) return
