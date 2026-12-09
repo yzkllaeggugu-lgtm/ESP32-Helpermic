@@ -1,5 +1,12 @@
 # HelperMic 0.4.2
 
+## Bluetooth controller memory startup fix (v0.5.2)
+
+Arduino-ESP32 2.0.17 calls a weak `btInUse()` flag in `initArduino()`, before the application `setup()`. Our direct ESP-IDF Bluetooth controller code did not provide this marker, so Arduino released Bluetooth memory during startup. This makes `esp_bt_controller_init()` fail with `ESP_ERR_INVALID_STATE` (0x0103, `CTRL INIT`). v0.5.2 supplies a strong, C-linkage `btInUse()` returning true. CI now inspects the final ELF with Xtensa `nm` to make sure the application overrides Arduino's weak fallback. 
+
+Unlike the earlier 0.5.1 SPP initialization race fix, **this** addresses the controller initialization failure. Use the 0.5.2 application BIN at offset **0x10000**, with erase-all **OFF** to keep saved Wi-Fi and pairing settings. The Android app stays at 0.5.0. There is no need to change the WDTT VPN. 
+
+
 ## Bluetooth startup fix (firmware 0.5.1)
 
 Bluetooth discovery is deferred until the SPP server reports ready; transient scan-mode failures are retried without tearing down the controller. On-device BT errors now identify the failing stage (such as SCAN MODE, SPP START, or PAIR AUTH). The old 0x0103 display could also mean a generic authentication failure, so this diagnostic is important. A new 0xA0xx pairing code reports the real Classic Bluetooth auth status in its low byte; remove an existing Android Bluetooth bond and pair again when that appears. Pairing is confirmed by comparing the six digits on both devices, pressing M5 on the stick. The Android companion app remains version 0.5.0 and does not need updating.

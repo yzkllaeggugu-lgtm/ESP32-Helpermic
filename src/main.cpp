@@ -1,4 +1,10 @@
 #include <Arduino.h>
+
+// Arduino-ESP32 2.0.17 calls the weak btInUse() hook in initArduino(),
+// BEFORE setup(). Without a strong override it permanently releases BTDM
+// controller memory, causing esp_bt_controller_init() to fail 0x103.
+// Keep C linkage: the ESP32 Arduino core implementation is compiled as C.
+extern "C" bool btInUse() { return true; }
 #include <cmath>
 #include <vector>
 #include <algorithm>
@@ -245,7 +251,7 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.5.1";
+constexpr char VERSION[] = "0.5.2";
 // Requested fixed phone-hotspot password. Public in repo and firmware.
 constexpr char HOTSPOT_PASSWORD[] = "987456654123";
 constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 320, HEADROOM = 1024;

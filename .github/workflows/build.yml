@@ -24,13 +24,15 @@ jobs:
       - name: Verify Wi-Fi reconnect scenarios
         run: python scripts/test_wifi_connection.py
       - run: pio run
+      - name: Verify Arduino BT memory is retained before setup
+        run: python scripts/verify_bt_memory.py
       - name: Verify Bluetooth protocol and shared Android fixtures
         run: python scripts/test_bluetooth_protocol.py
       - name: Package application and complete flash image
         run: python scripts/package_firmware.py
       - uses: actions/upload-artifact@v4
         with:
-          name: HelperMic-0.5.1-firmware
+          name: HelperMic-0.5.2-firmware
           if-no-files-found: error
           path: dist/firmware/
   android:
