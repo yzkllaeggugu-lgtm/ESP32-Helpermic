@@ -29,7 +29,7 @@ class WavValidatorTest {
         rejected(wav(8_000).also { it[20] = 3 })
         rejected(wav(8_000).also { it[34] = 8 })
         rejected(wav(8_000).also { it[32] = 4 })
-        rejected(wav(8_000).also { it[28] = 0 })
+        rejected(wav(8_000).also { it[29] = 0 })
     }
 
     @Test fun rejectsTruncatedOrForgedContainerLengths() {

@@ -13,6 +13,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
+import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 
 internal class DeviceProvisioner(context: Context) {
@@ -60,7 +61,9 @@ internal class DeviceProvisioner(context: Context) {
 
     private fun client(network: Network) = OkHttpClient.Builder()
         .socketFactory(network.socketFactory)
-        .dns(Dns { hostname -> network.getAllByName(hostname).toList() })
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> = network.getAllByName(hostname).toList()
+        })
         .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS)

@@ -670,12 +670,15 @@ void performPhoneRecording() {
   if (status != 202 || deserializeJson(doc, response)) { finishWorker(false, "PHONE ERROR", "Invalid job acknowledgement"); return; }
   const String id = doc["id"] | "";
   if (!validJobId(id)) { finishWorker(false, "PHONE ERROR", "Invalid job ID"); return; }
-  const String url = phoneBase() + "/v1/jobs/" + id;
+  const String route = "/v1/jobs/" + id;
   const uint32_t started = millis(); int consecutiveErrors = 0;
   while (millis() - started < 300000 && !cancelWorker.load()) {
     vTaskDelay(pdMS_TO_TICKS(1000)); response = ""; detail = ""; status = 0;
-    if (!requestHttp(url, phoneToken, "GET", "", nullptr, 0, response, detail, status, 6000)) {
+    if (!requestHttp(phoneBase() + route, phoneToken, "GET", "", nullptr, 0, response, detail, status, 6000)) {
       if (cancelWorker.load()) break;
+      // Let the main loop's 10-second Wi-Fi reconnection recover an accepted
+      // job. Polling is safe to retry; submitting the WAV again is not.
+      if (WiFi.status() != WL_CONNECTED) { setStage(JobStage::Connecting); continue; }
       if ((status > 0 && status < 500) || ++consecutiveErrors >= 5) { finishWorker(false, "PHONE ERROR", detail); return; }
       continue;
     }
@@ -767,17 +770,22 @@ void performDirectRecording() {
   else finishWorker(true, "AI ANSWER", answer);
 }
 void workerTask(void *) {
-  xSemaphoreTake(workerMutex, portMAX_DELAY); const JobKind kind = worker.kind; const String id = worker.identifier; xSemaphoreGive(workerMutex);
-  if (kind == JobKind::Health) {
-    String response, detail; int status = 0;
-    bool ok = requestHttp(phoneBase() + "/v1/health", phoneToken, "GET", "", nullptr, 0, response, detail, status, 3000);
-    JsonDocument doc;
-    if (ok) ok = !deserializeJson(doc, response) && doc["protocol"].as<int>() == 1;
-    finishWorker(ok, "", "", ok && (doc["ready"] | false));
-  } else if (kind == JobKind::Inbox) performInbox();
-  else if (kind == JobKind::Acknowledge) performAcknowledgement(id);
-  else if (companionMode) performPhoneRecording();
-  else performDirectRecording();
+  // FreeRTOS task deletion does not unwind C++ locals. End their scope first.
+  {
+    xSemaphoreTake(workerMutex, portMAX_DELAY);
+    const JobKind kind = worker.kind; const String id = worker.identifier;
+    xSemaphoreGive(workerMutex);
+    if (kind == JobKind::Health) {
+      String response, detail; int status = 0;
+      bool ok = requestHttp(phoneBase() + "/v1/health", phoneToken, "GET", "", nullptr, 0, response, detail, status, 3000);
+      JsonDocument doc;
+      if (ok) ok = !deserializeJson(doc, response) && doc["protocol"].as<int>() == 1;
+      finishWorker(ok, "", "", ok && (doc["ready"] | false));
+    } else if (kind == JobKind::Inbox) performInbox();
+    else if (kind == JobKind::Acknowledge) performAcknowledgement(id);
+    else if (companionMode) performPhoneRecording();
+    else performDirectRecording();
+  }
   vTaskDelete(nullptr);
 }
 bool workerActive() {
@@ -803,7 +811,7 @@ void serviceWorker() {
   if (!finished) {
     if (kind == JobKind::Recording && !pendingSetup) {
       switch (stage) {
-        case JobStage::Connecting: title = "CONNECTING"; message = "Secure clock / network"; break;
+        case JobStage::Connecting: title = "CONNECTING"; message = companionMode ? "Waiting for hotspot..." : "Secure clock / network"; break;
         case JobStage::Uploading: title = "SENDING VOICE"; message = companionMode ? "Sending to phone..." : "Sending to API..."; break;
         case JobStage::Queued: title = "QUEUED"; message = "Waiting for phone..."; break;
         case JobStage::Transcribing: title = "TRANSCRIBING"; message = "Recognizing speech..."; break;

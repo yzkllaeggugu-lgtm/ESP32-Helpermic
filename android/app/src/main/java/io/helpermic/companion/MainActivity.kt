@@ -34,10 +34,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.automirrored.rounded.HelpOutline
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.*
+import io.helpermic.companion.icons.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -342,7 +339,11 @@ private fun SpeechScreen(settings: AppSettings, download: DownloadState, revisio
                         }
                         Column(Modifier.weight(1f).padding(start = 13.dp)) {
                             Text(spec.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                            Text(if (spec.id.startsWith("base")) "Основной вариант" else "Меньше и быстрее", color = Muted, fontSize = 12.sp)
+                            Text(when {
+                                spec.id.startsWith("base") -> "Основной вариант"
+                                spec.id.startsWith("small") -> "Более крупная модель"
+                                else -> "Меньше и быстрее"
+                            }, color = Muted, fontSize = 12.sp)
                         }
                         if (selected) Icon(Icons.Rounded.CheckCircle, "Выбрана", tint = Lime, modifier = Modifier.size(21.dp))
                     }

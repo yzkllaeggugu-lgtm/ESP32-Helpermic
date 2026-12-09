@@ -9,6 +9,8 @@ Source: <https://github.com/ggml-org/whisper.cpp/tree/4979e04f5dcaccb36057e059bb
 
 Copyright (c) 2023-2024 The ggml authors
 
+Portions of the ggml CPU operations: Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng.
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -29,7 +31,7 @@ SOFTWARE.
 
 ## Whisper models
 
-The optional multilingual Tiny Q5_1 and Base Q5_1 models are conversions of
+The optional multilingual Tiny Q5_1, Base Q5_1 and Small Q5_1 models are conversions of
 OpenAI Whisper weights, distributed under the MIT license. They are downloaded
 separately, from a fixed revision of the whisper.cpp author's model repository:
 

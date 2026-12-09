@@ -159,7 +159,7 @@ class CompanionManager private constructor(context: Context) {
             server = null
         }
         synchronized(monitor) { activeWorker?.cancel() }
-        recognizer.cancel()
+        recognizer.release()
         _bridge.update { it.copy(running = false, phase = "Связь выключена", lastDeviceSeenAt = 0) }
     }
 

@@ -32,7 +32,7 @@ internal class OpenAiClient {
         val request = authorized(Request.Builder().url(ApiUrls.endpoint(settings.sttBaseUrl, "audio/transcriptions")), settings.sttApiKey)
             .post(body).build()
         val json = parse(HttpTransport.execute(client, request))
-        return json.optString("text").trim().takeIf { it.isNotBlank() }
+        return (json.opt("text") as? String)?.trim()?.takeIf { it.isNotBlank() }
             ?: throw IOException("Сервер распознавания не вернул текст")
     }
 
