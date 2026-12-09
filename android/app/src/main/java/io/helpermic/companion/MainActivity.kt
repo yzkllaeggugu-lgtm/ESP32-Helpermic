@@ -610,7 +610,7 @@ private fun HistoryScreen(
         item {
             SurfaceCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Mic, null, tint = Lime)
+                    Icon(Icons.Rounded.GraphicEq, null, tint = Lime)
                     Text("Сохранённые WAV · ${audio.size}", modifier = Modifier.weight(1f).padding(start = 11.dp), fontWeight = FontWeight.SemiBold)
                     if (audio.isNotEmpty()) TextButton(onClick = { confirmAudio = true }) { Text("Удалить все") }
                 }
