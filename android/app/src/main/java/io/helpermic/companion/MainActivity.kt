@@ -203,7 +203,7 @@ private fun HelperApp(vm: HelperViewModel) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text("Удерживай большую M5, пока говоришь. Отпусти — запись уйдёт на телефон, а текст или ответ появится на стике.")
-                Text("Короткое M5 — прокрутка вверх. Маленькая B — вниз. Удержание B 5 секунд — настройка подключения.")
+                Text("Короткое M5 — вверх по тексту, B — вниз. Удержи B 2,5 секунды для меню Wi-Fi: B листает, M5 выбирает. Для сопряжения введи в приложении 8 цифр с экрана стика.")
                 Text("Bluetooth передаёт запись со стика на телефон без точки доступа. Телефон распознаёт речь и отправляет текст в API через свою обычную сеть, включая VPN. WDTT менять не нужно.")
                 Text("Для первого сопряжения удерживай B 5 секунд. В настройках Bluetooth телефона выбери HelperMic и сравни код на обоих экранах: M5 — подтвердить, B — отклонить. Затем выбери стик в приложении и включи связь.")
                 Text("Wi-Fi остаётся дополнительным режимом. Короткое B на экране настройки стика переключает Bluetooth и Wi-Fi. Для работы без интернета скачай модель речи и отключи ответ ИИ.")
@@ -226,6 +226,7 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
     val bluetoothMode = settings.linkTransport == LinkTransport.BLUETOOTH
     val modelReady = vm.models.isInstalled(settings.offlineModelId)
     var setupOpen by rememberSaveable(settings.paired) { mutableStateOf(!settings.paired) }
+    var pairingCode by rememberSaveable { mutableStateOf("") }
     LazyColumn(contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 14.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
         item {
             Eyebrow("ТВОЙ ГОЛОС. ТВОЙ ПОМОЩНИК.")
@@ -283,12 +284,31 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
                 MetricCard("ОТВЕТ ИИ", if (settings.chatEnabled) "Включён" else "Только текст", Icons.Rounded.AutoAwesome, Modifier.weight(1f))
             }
         }
+        if (!bluetoothMode) item {
+            SurfaceCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Wifi, null, tint = Lime)
+                    Column(Modifier.weight(1f).padding(start = 13.dp)) {
+                        Text("Сопряжение по коду", fontWeight = FontWeight.SemiBold)
+                        Text("Без подключения к сети HelperMic-Setup", fontSize = 12.sp, color = Muted)
+                    }
+                }
+                Text("На стике удерживай B 2,5 секунды, выбери Wi-Fi точку телефона через M5. Подожди подключения и введи сюда 8-значный код с экрана. Включи раздачу 2,4 ГГц.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
+                Input("Код с экрана стика", pairingCode, { pairingCode = it.filter(Char::isDigit).take(8) }, placeholder = "12345678")
+                Button(onClick = { vm.pairByCode(pairingCode) }, enabled = operation == null && pairingCode.length == 8,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                    Text("Сопрячь со стиком через точку доступа")
+                }
+                Text("Код действует 3 минуты. Старое сопряжение сохраняется при смене сети; для другого телефона выбери PAIR PHONE AGAIN в меню стика.",
+                    fontSize = 11.sp, color = Muted, lineHeight = 16.sp)
+            }
+        }
         item {
             SurfaceCard {
                 Row(Modifier.fillMaxWidth().clickable { setupOpen = !setupOpen }, verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.WifiTethering, null, tint = Lime)
                     Column(Modifier.weight(1f).padding(horizontal = 13.dp)) {
-                        Text(if (settings.paired) "Подключение стика" else "Первая настройка", fontWeight = FontWeight.SemiBold)
+                        Text("Резервная настройка через HelperMic-Setup", fontWeight = FontWeight.SemiBold)
                         Text(if (bluetoothMode) (settings.bluetoothAddress.ifBlank { "Сопряжение по Bluetooth" }) else if (settings.paired) settings.hotspotSsid else "Три шага — и готово", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
                     }
                     Icon(if (setupOpen) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, "Настройка", tint = Muted)

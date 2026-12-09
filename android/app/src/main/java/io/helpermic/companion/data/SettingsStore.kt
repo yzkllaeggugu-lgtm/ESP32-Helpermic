@@ -20,7 +20,8 @@ internal class SettingsStore(context: Context) {
     var loadError: String? = null
         private set
     val initial: AppSettings
-    val pairingToken: String
+    @Volatile var pairingToken: String
+        private set
 
     init {
         val saved = preferences.getString("payload", null)
@@ -62,6 +63,12 @@ internal class SettingsStore(context: Context) {
         loadError = null
     }
 
+    fun adoptPairingToken(token: String, settings: AppSettings) = synchronized(lock) {
+        require(token.matches(Regex("[0-9a-f]{64}")))
+        val previous = pairingToken
+        pairingToken = token
+        try { save(settings) } catch (e: Exception) { pairingToken = previous; throw e }
+    }
     private fun decodeSettings(json: JSONObject) = AppSettings(
         // Existing Wi-Fi installations retain their selected transport after an update.
         linkTransport = runCatching { LinkTransport.valueOf(json.optString("linkTransport",

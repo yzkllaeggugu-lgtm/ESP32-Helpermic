@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 
 /** Small one-request-per-connection HTTP endpoint with explicit limits at every boundary. */
 class BridgeHttpServer(
-    private val token: String,
+    @Volatile private var token: String,
     private val port: Int = 8765,
     private val handler: (Request) -> Response,
     private val onAuthenticated: () -> Unit = {},
@@ -34,6 +34,10 @@ class BridgeHttpServer(
     }
     @Volatile private var listener: ServerSocket? = null
     val boundPort: Int get() = listener?.localPort ?: 0
+    fun updatePairingToken(next: String) {
+        require(next.matches(Regex("[0-9a-f]{64}")))
+        token = next
+    }
 
     @Synchronized fun start() {
         check(listener == null) { "Сервер уже запущен" }
@@ -89,9 +93,10 @@ class BridgeHttpServer(
             // Browser-originated requests are never part of the device protocol.
             if (headers.containsKey("origin")) throw HttpError(403)
             if (headers.containsKey("transfer-encoding")) throw HttpError(400)
+            val pairingRequest = method == "POST" && path == "/v1/pair"
             val authorization = headers["authorization"].orEmpty().toByteArray(StandardCharsets.US_ASCII)
             val expected = "Bearer $token".toByteArray(StandardCharsets.US_ASCII)
-            if (!MessageDigest.isEqual(authorization, expected)) throw HttpError(401)
+            if (!pairingRequest && !MessageDigest.isEqual(authorization, expected)) throw HttpError(401)
             val bodySize = headers["content-length"]?.let {
                 if (!it.matches(Regex("[0-9]{1,9}"))) throw HttpError(400)
                 it.toInt()
@@ -100,7 +105,11 @@ class BridgeHttpServer(
             if (method == "GET" && bodySize != 0) throw HttpError(400)
             if (method == "POST") {
                 val isAck = path.matches(Regex("/v1/inbox/[0-9a-f]{32}/ack"))
-                if (isAck) {
+                if (pairingRequest) {
+                    if (bodySize > 512) throw HttpError(413)
+                    if (headers["content-type"]?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.US) != "application/json")
+                        throw HttpError(415)
+                } else if (isAck) {
                     if (bodySize != 0) throw HttpError(400)
                 } else if (path != "/v1/jobs" ||
                     headers["content-type"]?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.US) != "audio/wav") {

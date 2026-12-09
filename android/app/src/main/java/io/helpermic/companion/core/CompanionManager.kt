@@ -39,6 +39,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.UUID
 import javax.net.ssl.SSLException
 
@@ -54,6 +55,10 @@ class CompanionManager private constructor(context: Context) {
     private val settingsMutex = Mutex()
     private val monitor = Any()
     private val serverMonitor = Any()
+    private val pairingMonitor = Any()
+    private var expectedPin: String? = null
+    private var pinExpiresAt = 0L
+    private var failedPinCount = 0
     private val jobs = linkedMapOf<String, VoiceJob>()
     private val inbox = ArrayDeque<String>()
     private var activeWorker: Job? = null
@@ -118,6 +123,14 @@ class CompanionManager private constructor(context: Context) {
         return info
     }
 
+    fun armCodePairing(rawPin: String) {
+        val pin = rawPin.trim()
+        require(pin.matches(Regex("[0-9]{8}"))) { "Введи 8 цифр с экрана стика" }
+        synchronized(pairingMonitor) {
+            expectedPin = pin; pinExpiresAt = System.currentTimeMillis() + 180_000; failedPinCount = 0
+        }
+        start()
+    }
     fun start() {
         try {
             _bridge.update { if (!it.running) it.copy(phase = "Запускаю связь…", error = null) else it }
@@ -237,6 +250,36 @@ class CompanionManager private constructor(context: Context) {
     }
 
     private fun handleRequest(request: BridgeHttpServer.Request): BridgeHttpServer.Response {
+        if (request.method == "POST" && request.path == "/v1/pair") {
+            if (_settings.value.linkTransport != LinkTransport.WIFI)
+                return response(403, JSONObject().put("error", "Switch HelperMic to Wi-Fi"))
+            val data = runCatching { JSONObject(request.body.toString(Charsets.UTF_8)) }.getOrNull()
+                ?: return response(400, JSONObject().put("error", "Invalid pairing JSON"))
+            val pin = data.optString("pin")
+            val token = data.optString("token")
+            if (!pin.matches(Regex("[0-9]{8}")) || !token.matches(Regex("[0-9a-f]{64}")) ||
+                data.optInt("protocol", -1) != 1)
+                return response(400, JSONObject().put("error", "Invalid pairing fields"))
+            val accepted = synchronized(pairingMonitor) {
+                val expected = expectedPin
+                val inWindow = System.currentTimeMillis() <= pinExpiresAt
+                val same = expected != null && inWindow && failedPinCount < 8 &&
+                    MessageDigest.isEqual(expected.toByteArray(Charsets.US_ASCII), pin.toByteArray(Charsets.US_ASCII))
+                if (same) expectedPin = null else if (inWindow) failedPinCount++
+                same
+            }
+            if (!accepted) return response(403, JSONObject().put("error", "Pairing PIN mismatch or expired"))
+            return try {
+                val next = _settings.value.copy(paired = true)
+                store.adoptPairingToken(token, next)
+                server?.updatePairingToken(token)
+                _settings.value = next
+                _bridge.update { it.copy(lastDeviceSeenAt = System.currentTimeMillis(), error = null, phase = "Стик сопряжён") }
+                response(200, JSONObject().put("ok", true).put("protocol", 1))
+            } catch (_: Exception) {
+                response(500, JSONObject().put("error", "Cannot save pairing"))
+            }
+        }
         if (request.method == "GET" && request.path == "/v1/health") {
             val reason = readinessError(_settings.value)
             return response(200, JSONObject().put("protocol", 1).put("ready", reason == null)

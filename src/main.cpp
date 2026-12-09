@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <cmath>
 #include <vector>
+#include <algorithm>
 #include <time.h>
 #include <M5Unified.h>
 #include <esp_heap_caps.h>
@@ -244,7 +245,9 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.4.2";
+constexpr char VERSION[] = "0.5.0";
+// Requested fixed phone-hotspot password. Public in repo and firmware.
+constexpr char HOTSPOT_PASSWORD[] = "987456654123";
 constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 320, HEADROOM = 1024;
 constexpr size_t MAX_REPLY = 16384, MAX_SETUP_HEADERS = 1536, MAX_SETUP_BODY = 1536;
 constexpr uint32_t HEALTH_INTERVAL_MS = 10000, INBOX_INTERVAL_MS = 2000;
@@ -271,6 +274,12 @@ String bluetoothError;
 bool recording = false, busy = false, resultPage = false, uiReady = false;
 bool aHeld = false, bHeld = false, pendingRecording = false, pendingSetup = false;
 bool wasConnected = false, phoneOnline = false, phoneReady = false;
+bool wifiMenu = false, wifiScanning = false, pairedWithPhone = false, pendingWifiMenu = false;
+struct NearbyWifi { String name; int16_t rssi; bool open; };
+std::vector<NearbyWifi> nearby;
+size_t selectedWifiRow = 0;
+String pairPin;
+uint32_t lastPairAttempt = 0;
 uint32_t aStart = 0, bStart = 0, lastDraw = 0, lastHealth = 0, lastInbox = 0;
 String lastInboxId, pendingInboxId, pendingInboxTitle, pendingInboxText, pendingAck;
 uint8_t *storage = nullptr;
@@ -280,7 +289,7 @@ float level = 0;
 std::vector<String> lines;
 size_t topLine = 0;
 
-enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording, BluetoothHello };
+enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording, BluetoothHello, Pairing };
 enum class JobStage : uint8_t { Connecting, Uploading, Queued, Transcribing, Thinking };
 struct WorkerState {
   bool active = false, finished = false, success = false, ready = false;
@@ -398,6 +407,40 @@ void draw() {
     ui.setTextSize(3); ui.setTextColor(TFT_WHITE); ui.setCursor(57, 55); ui.printf("%06u", unsigned(bt.number));
     ui.setTextSize(1); ui.setTextColor(MUTED); ui.setCursor(10, 91); ui.print("Accept only matching numbers");
     footer("M5: yes   B: no");
+  } else if (wifiMenu) {
+    ui.setTextColor(UI_BLUE); ui.setCursor(10, 31);
+    ui.print(wifiScanning ? "SCANNING 2.4 GHz..." : "SELECT PHONE HOTSPOT");
+    if (wifiScanning) {
+      ui.setTextColor(MUTED); ui.setCursor(10, 59); ui.print("Looking for nearby networks...");
+    } else {
+      const size_t total = nearby.size() + 5;
+      const size_t first = (selectedWifiRow / 4) * 4;
+      for (size_t j = 0; j < 4 && first + j < total; ++j) {
+        const size_t i = first + j; const int y = 44 + int(j) * 18;
+        if (i == selectedWifiRow) ui.fillRoundRect(7, y - 2, 226, 18, 5, 0x214C);
+        ui.setFont(&fonts::efontCN_12); ui.setTextSize(1);
+        ui.setTextColor(i == selectedWifiRow ? TFT_WHITE : MUTED);
+        ui.setCursor(12, y);
+        if (i < nearby.size()) {
+          String label = nearby[i].name;
+          while (label.length() && ui.textWidth(label.c_str()) > 158) {
+            size_t end = label.length() - 1;
+            while (end && (uint8_t(label[end]) & 0xC0) == 0x80) --end;
+            label.remove(end);
+          }
+          ui.print(label);
+          ui.setFont(&fonts::Font0); ui.setCursor(178, y + 1);
+          ui.printf("%ddB%s", int(nearby[i].rssi), nearby[i].open ? " OPEN" : "");
+        } else {
+          static const char *actions[] = {"SCAN AGAIN", "PAIR PHONE AGAIN", "BLUETOOTH SETUP", "LEGACY APP SETUP", "BACK"};
+          ui.print(actions[i - nearby.size()]);
+        }
+      }
+      if (nearby.empty()) {
+        ui.setTextColor(UI_RED); ui.setCursor(10, 30); ui.print("NO 2.4 GHz NETWORKS");
+      }
+    }
+    footer("M5 select   B next   Hold B back");
   } else if (configuring && bluetoothSetup) {
     ui.setTextColor(UI_BLUE); ui.setCursor(10, 31); ui.print("BLUETOOTH SETUP");
     ui.setTextColor(TFT_WHITE); ui.setCursor(10, 49); ui.print(bluetoothName);
@@ -447,6 +490,11 @@ void draw() {
       const int w = int(220.0 * used / LIMIT);
       if (w > 0) ui.fillRoundRect(10, 103, w, 5, 2, accent);
       footer("Release M5 to send");
+    } else if (!bluetoothMode && connection.ready() && companionMode && !pairedWithPhone) {
+      ui.setTextColor(UI_BLUE); ui.setCursor(10, 50); ui.print("PAIR IN HELPERMIC APP");
+      ui.setTextColor(TFT_WHITE); ui.setTextSize(2); ui.setCursor(14, 68); ui.print(pairPin);
+      ui.setTextSize(1); ui.setTextColor(MUTED); ui.setCursor(10, 102); ui.print("Enter this code in the app");
+      footer("Hold B: WiFi networks");
     } else if (bluetoothMode) {
       ui.setTextSize(1); ui.setTextColor(MUTED);
       ui.setCursor(10, 50); ui.print(bluetoothName);
@@ -455,7 +503,7 @@ void draw() {
       ui.setCursor(10, 101);
       if (bt.error) ui.printf("BT status: 0x%04X", unsigned(bt.error));
       else if (!bluetoothError.isEmpty()) ui.print(bluetoothError.substring(0, 35));
-      footer("Hold M5: REC   Hold B: setup");
+      footer("Hold M5: REC   Hold B: WiFi");
     } else {
       ui.setTextSize(1); ui.setTextColor(MUTED);
       ui.setCursor(10, 50); ui.print("SSID "); ui.print(ssid.substring(0, 30));
@@ -471,7 +519,7 @@ void draw() {
       if (connection.lastError() == WifiConnection::WatchdogError) ui.print("Connection timeout: restarting");
       else if (connection.lastError()) ui.printf("WiFi command: 0x%04X", unsigned(connection.lastError()));
       else if (connection.ready() && companionMode && !phoneOnline) ui.print("WiFi up; check app connection");
-      footer("Hold M5: REC   Hold B: setup");
+      footer("Hold M5: REC   Hold B: WiFi");
     }
   }
   ui.pushSprite(0, 0); lastDraw = millis();
@@ -511,6 +559,8 @@ void working(const char *name, const char *detail) {
   busy = true; resultPage = false; title = name; message = detail; draw();
 }
 
+String newPairingToken();
+void openWifiMenu();
 void loadConfig() {
   // Older firmwares' direct HTTP/HTTPS API credentials remain usable after upgrade.
   ssid = prefs.getString("ssid", ""); password = prefs.getString("pass", "");
@@ -532,6 +582,48 @@ void loadConfig() {
       }
     }
   }
+  // Prefer the SSID selected on the stick over legacy app-provisioned Wi-Fi.
+  const String selected = prefs.getString("wifi_selected", "");
+  if (!selected.isEmpty() && selected.length() < 256) {
+    JsonDocument choice;
+    if (!deserializeJson(choice, selected) && choice["ssid"].is<const char *>() &&
+        choice["password"].is<const char *>()) {
+      const String name = choice["ssid"].as<String>(), pass = choice["password"].as<String>();
+      if (validWifi(name, pass)) {
+        ssid = name; password = pass; bluetoothMode = false; companionMode = true;
+      }
+    }
+  }
+  const String localToken = prefs.getString("local_token", "");
+  if (validToken(localToken)) {
+    phoneToken = localToken; companionMode = true;
+    pairedWithPhone = prefs.getBool("paired_phone", false);
+  } else pairedWithPhone = validToken(phoneToken);
+  if (!pairedWithPhone && companionMode) {
+    if (!validToken(phoneToken)) {
+      phoneToken = newPairingToken();
+      prefs.putString("local_token", phoneToken);
+      prefs.putBool("paired_phone", false);
+    }
+    pairPin = String(10000000UL + (esp_random() % 90000000UL));
+    lastPairAttempt = millis() - 7000;
+  }
+}
+String newPairingToken() {
+  char result[65]; static const char hex[] = "0123456789abcdef";
+  for (int i = 0; i < 32; ++i) {
+    const uint8_t b = uint8_t(esp_random());
+    result[i * 2] = hex[b >> 4]; result[i * 2 + 1] = hex[b & 15];
+  }
+  result[64] = 0; return String(result);
+}
+void renewPairing() {
+  const String token = newPairingToken();
+  if (prefs.putString("local_token", token) != token.length()) { error("Could not save pairing token"); return; }
+  prefs.putBool("paired_phone", false);
+  phoneToken = token; pairedWithPhone = false;
+  pairPin = String(10000000UL + (esp_random() % 90000000UL));
+  lastPairAttempt = millis() - 7000;
 }
 
 void resetSetupClient() {
@@ -577,7 +669,9 @@ void processSetupRequest() {
   String stored; serializeJson(clean, stored);
   // One NVS value makes the settings update atomic if power is interrupted.
   if (prefs.putString("phone_cfg", stored) != stored.length()) { setupError(500, "Could not save settings"); return; }
-  ssid = s; password = p; phoneToken = token; phonePort = uint16_t(port); companionMode = true; bluetoothMode = false;
+  prefs.remove("wifi_selected"); prefs.remove("local_token"); prefs.remove("paired_phone");
+  ssid = s; password = p; phoneToken = token; phonePort = uint16_t(port);
+  companionMode = true; bluetoothMode = false; pairedWithPhone = true; pairPin = "";
   setupReply(200, "{\"ok\":true,\"protocol\":1,\"retry_seconds\":10}");
   leaveSetupAt = millis() + 1800; draw();
 }
@@ -649,12 +743,13 @@ void restartWifiDriver() {
   WiFi.setAutoReconnect(false);
   esp_err_t result = ESP_OK;
   if (!WiFi.mode(WIFI_OFF) || !WiFi.mode(WIFI_STA)) result = ESP_FAIL;
+  if (result == ESP_OK) WiFi.setSleep(false); // Avoid modem-sleep delays on phone hotspots.
   if (result == ESP_OK && !WiFi.config(IPAddress(), IPAddress(), IPAddress())) result = ESP_FAIL;
   if (result == ESP_OK) {
     wifi_config_t config{};
     memcpy(config.sta.ssid, ssid.c_str(), min(ssid.length(), sizeof(config.sta.ssid)));
     memcpy(config.sta.password, password.c_str(), min(password.length(), sizeof(config.sta.password)));
-    config.sta.scan_method = WIFI_FAST_SCAN;
+    config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     config.sta.threshold.rssi = -127;
     config.sta.threshold.authmode = password.isEmpty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
@@ -667,6 +762,7 @@ void restartWifiDriver() {
   portEXIT_CRITICAL(&wifiStateMutex);
 }
 void startStation() {
+  wifiMenu = false; wifiScanning = false; nearby.clear(); WiFi.scanDelete();
   bluetooth.end(); bluetoothMode = false; bluetoothSetup = false;
   configuring = false; leaveSetupAt = 0; phoneOnline = false; phoneReady = false; wasConnected = false;
   resetSetupClient(); setupServer.end();
@@ -675,6 +771,7 @@ void startStation() {
   resultPage = false; busy = false; title = "WAITING FOR HOTSPOT"; draw();
 }
 void startPortal() {
+  wifiMenu = false; wifiScanning = false; nearby.clear(); WiFi.scanDelete();
   bluetooth.end(); bluetoothMode = false; bluetoothSetup = false;
   configuring = true; busy = false; recording = false; resultPage = false;
   pendingRecording = false; pendingSetup = false; leaveSetupAt = 0; aHeld = false; bHeld = false;
@@ -691,6 +788,7 @@ void startPortal() {
   setupServer.begin(); setupServer.setNoDelay(true); draw();
 }
 void startBluetooth(bool pairing) {
+  wifiMenu = false; wifiScanning = false; nearby.clear(); WiFi.scanDelete();
   configuring = pairing; bluetoothSetup = pairing; bluetoothMode = true;
   busy = recording = resultPage = pendingRecording = pendingSetup = false;
   pendingWifiSetup = false; leaveSetupAt = 0; aHeld = bHeld = false;
@@ -712,6 +810,67 @@ void startBluetooth(bool pairing) {
   draw();
 }
 void startBluetoothSetup() { startBluetooth(true); }
+void scanWifiMenu() {
+  wifiScanning = true; selectedWifiRow = 0; nearby.clear(); draw();
+  if (!WiFi.mode(WIFI_STA)) { wifiScanning = false; draw(); return; }
+  const int count = WiFi.scanNetworks(false, false);
+  if (count > 0) {
+    for (int i = 0; i < count && nearby.size() < 16; ++i) {
+      const String name = WiFi.SSID(i);
+      if (name.isEmpty() || name.length() > 32) continue;
+      const int32_t rssi = WiFi.RSSI(i);
+      const bool open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+      bool duplicate = false;
+      for (auto &entry : nearby) {
+        if (entry.name == name) {
+          duplicate = true;
+          if (rssi > entry.rssi) { entry.rssi = int16_t(rssi); entry.open = open; }
+          break;
+        }
+      }
+      if (!duplicate) nearby.push_back({name, int16_t(rssi), open});
+    }
+  }
+  WiFi.scanDelete();
+  for (size_t i = 0; i < nearby.size(); ++i)
+    for (size_t j = i + 1; j < nearby.size(); ++j)
+      if (nearby[j].rssi > nearby[i].rssi) std::swap(nearby[i], nearby[j]);
+  wifiScanning = false; draw();
+}
+void openWifiMenu() {
+  if (recording) return;
+  wifiMenu = true; busy = false; resultPage = false; pendingWifiMenu = false;
+  aHeld = bHeld = false; pendingRecording = false; phoneOnline = phoneReady = false;
+  bluetooth.end(); bluetoothMode = false; bluetoothSetup = false; configuring = false;
+  portENTER_CRITICAL(&wifiStateMutex); wifiConnection.disable(); portEXIT_CRITICAL(&wifiStateMutex);
+  M5.Mic.end(); resetSetupClient(); setupServer.end();
+  WiFi.setAutoReconnect(false); WiFi.mode(WIFI_OFF);
+  scanWifiMenu();
+}
+void selectWifiMenu() {
+  if (selectedWifiRow < nearby.size()) {
+    const NearbyWifi choice = nearby[selectedWifiRow];
+    const String pass = choice.open ? "" : HOTSPOT_PASSWORD;
+    JsonDocument doc; doc["ssid"] = choice.name; doc["password"] = pass;
+    String saved; serializeJson(doc, saved);
+    if (!validWifi(choice.name, pass) || prefs.putString("wifi_selected", saved) != saved.length()) {
+      error("Unable to save selected WiFi. Retry."); return;
+    }
+    ssid = choice.name; password = pass; bluetoothMode = false; companionMode = true;
+    startStation(); return;
+  }
+  const size_t index = selectedWifiRow - nearby.size();
+  if (index == 0) scanWifiMenu();
+  else if (index == 1) {
+    renewPairing();
+    if (!ssid.isEmpty()) startStation(); else draw();
+  } else if (index == 2) {
+    prefs.remove("wifi_selected"); startBluetoothSetup();
+  } else if (index == 3) startPortal();
+  else if (!ssid.isEmpty()) startStation();
+  else scanWifiMenu();
+}
+
 void serviceWifi() {
   const uint32_t now = millis();
   portENTER_CRITICAL(&wifiStateMutex);
@@ -1134,7 +1293,18 @@ void workerTask(void *) {
     xSemaphoreTake(workerMutex, portMAX_DELAY);
     const JobKind kind = worker.kind; const String id = worker.identifier; const uint32_t generation = worker.generation;
     xSemaphoreGive(workerMutex);
-    if (kind == JobKind::BluetoothHello) {
+    if (kind == JobKind::Pairing) {
+      JsonDocument json; json["protocol"] = 1; json["pin"] = pairPin;
+      json["token"] = phoneToken; json["device_id"] = WiFi.macAddress();
+      String payload, response, detail; int status = 0; serializeJson(json, payload);
+      const bool ok = requestHttp(phoneBase() + "/v1/pair", "", "POST", "application/json",
+          reinterpret_cast<uint8_t *>(const_cast<char *>(payload.c_str())), payload.length(),
+          response, detail, status, 3500);
+      if (ok) {
+        JsonDocument reply;
+        finishWorker(!deserializeJson(reply, response) && (reply["ok"] | false), "", "");
+      } else finishWorker(false, "", "");
+    } else if (kind == JobKind::BluetoothHello) {
       String detail;
       const bool ok = bluetoothHandshake(generation, id, detail);
       finishWorker(ok, "BLUETOOTH", detail);
@@ -1187,7 +1357,8 @@ void serviceWorker() {
       String stored; serializeJson(config, stored);
       saved = !config.overflowed() && stored.length() && stored.length() <= MAX_SETUP_BODY && prefs.putString("phone_cfg", stored) == stored.length();
       if (saved) {
-        phoneToken = id; companionMode = true; bluetoothMode = true;
+        prefs.remove("wifi_selected"); prefs.remove("local_token"); prefs.remove("paired_phone");
+        phoneToken = id; companionMode = true; bluetoothMode = true; pairedWithPhone = true;
         bluetooth.setPairing(false); configuring = false; bluetoothSetup = false;
       }
     }
@@ -1206,6 +1377,9 @@ void serviceWorker() {
       }
     }
     return;
+  }
+  if (pendingWifiMenu) {
+    pendingWifiMenu = false; pendingRecording = false; busy = false; openWifiMenu(); return;
   }
   if (pendingSetup) {
     const bool wifi = pendingWifiSetup;
@@ -1229,6 +1403,11 @@ void serviceWorker() {
     return;
   }
   if (kind == JobKind::Recording) { showResult(heading, result); return; }
+  if (kind == JobKind::Pairing && success) {
+    if (prefs.putBool("paired_phone", true)) {
+      pairedWithPhone = true; pairPin = ""; lastHealth = millis() - HEALTH_INTERVAL_MS;
+    }
+  }
   if (kind == JobKind::Health) { phoneOnline = success; phoneReady = ready; }
   if (kind == JobKind::Inbox && success && id.length()) {
     if (id == lastInboxId) pendingAck = id;
@@ -1246,6 +1425,9 @@ void serviceInboxDisplay() {
 }
 void sendRecording() {
   recording = false; M5.Mic.end(); level = 0;
+  if (companionMode && !bluetoothMode && !pairedWithPhone) {
+    error("Pair the stick with HelperMic Android. Code: " + pairPin); return;
+  }
   if (used < RATE / 4) { error("Recording too short. Hold M5 while speaking."); return; }
   if (!(companionMode ? phoneLinkReady() : wifiReady())) {
     error(bluetoothMode ? "Connect the stick in the HelperMic app over Bluetooth. Hold B for setup." : "Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds. Hold B for setup."); return;
@@ -1278,13 +1460,25 @@ void setup() {
   loadConfig(); WiFi.persistent(false); WiFi.setAutoReconnect(false); WiFi.onEvent(wifiEvent); M5.update();
   if (M5.BtnB.isPressed()) startBluetoothSetup();
   else if (bluetoothMode && validToken(phoneToken)) startBluetooth(false);
-  else if (ssid.isEmpty() || (companionMode && !validToken(phoneToken))) startBluetoothSetup();
+  else if (ssid.isEmpty() || M5.BtnB.isPressed()) openWifiMenu();
   else startStation();
 }
 void loop() {
   M5.update();
   if (!uiReady) { delay(100); return; }
   bluetooth.service();
+  if (wifiMenu) {
+    if (M5.BtnB.wasPressed()) { bStart = millis(); bHeld = true; }
+    if (bHeld && M5.BtnB.isPressed() && millis() - bStart >= 1800) {
+      bHeld = false; if (!ssid.isEmpty()) startStation(); else scanWifiMenu(); return;
+    }
+    if (M5.BtnB.wasReleased() && bHeld) {
+      bHeld = false; selectedWifiRow = (selectedWifiRow + 1) % (nearby.size() + 5); draw();
+    }
+    if (M5.BtnA.wasReleased()) { selectWifiMenu(); return; }
+    if (millis() - lastDraw >= 1000) draw();
+    delay(5); return;
+  }
   const auto confirmation = bluetooth.snapshot();
   if (confirmation.confirmation) {
     aHeld = bHeld = false;
@@ -1344,20 +1538,21 @@ void loop() {
     return;
   }
   if (!busy && aHeld && M5.BtnA.isPressed() && millis() - aStart >= 350) { aHeld = false; beginRecording(); return; }
-  if (bHeld && M5.BtnB.isPressed() && millis() - bStart >= 5000) {
-    bHeld = false; aHeld = false;
-    pendingWifiSetup = false;
+  if (bHeld && M5.BtnB.isPressed() && millis() - bStart >= 2500) {
+    bHeld = false; aHeld = false; pendingWifiSetup = false;
     if (workerActive()) {
-      pendingSetup = true; pendingRecording = false; cancelWorker.store(true);
+      pendingWifiMenu = true; pendingRecording = false; cancelWorker.store(true);
       bluetooth.disconnect(bluetooth.snapshot().generation);
-      working("CANCELLING", "Waiting for network...");
-    } else startBluetoothSetup();
+      working("CANCELLING", "Opening WiFi menu...");
+    } else openWifiMenu();
     return;
   }
   if (M5.BtnA.wasReleased() && aHeld) { aHeld = false; if (resultPage && topLine) { --topLine; draw(); } }
   if (M5.BtnB.wasReleased() && bHeld) { bHeld = false; if (resultPage && topLine + 5 < lines.size()) { ++topLine; draw(); } }
   if (!busy && !recording && !workerActive() && companionMode && phoneLinkReady()) {
-    if (millis() - lastHealth >= HEALTH_INTERVAL_MS) { lastHealth = millis(); startWorker(JobKind::Health); }
+    if (!bluetoothMode && !pairedWithPhone) {
+      if (millis() - lastPairAttempt >= 7000) { lastPairAttempt = millis(); startWorker(JobKind::Pairing); }
+    } else if (millis() - lastHealth >= HEALTH_INTERVAL_MS) { lastHealth = millis(); startWorker(JobKind::Health); }
     else if (millis() - lastInbox >= INBOX_INTERVAL_MS) {
       lastInbox = millis();
       if (pendingAck.length()) startWorker(JobKind::Acknowledge, pendingAck);

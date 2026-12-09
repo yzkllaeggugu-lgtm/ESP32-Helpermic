@@ -1,5 +1,16 @@
 # HelperMic 0.4.2
 
+## Wi-Fi scanner and on-device hotspot selection (0.5.0)
+
+1. Set the phone hotspot to 2.4 GHz. Configure it with the fixed password requested for this custom build. The password is compiled into the firmware and is publicly visible in the repository; do not use it as an account password or share the hotspot with untrusted users.
+2. Hold **B** for 2.5 seconds (or boot without a saved network). ESP32 scans nearby 2.4 GHz SSIDs and shows a list on its display. **B** cycles; **M5** selects. **Hold B** to close the menu. The list also includes **SCAN AGAIN**, **PAIR PHONE AGAIN**, **BLUETOOTH SETUP**, and **LEGACY APP SETUP**.
+3. Choose your phone hotspot SSID. It is saved in NVS and retried after reconnect/reboot. `Last 201: HOTSPOT NOT FOUND` indicates the name is not detected, not a password error. Scan again after enabling the hotspot.
+4. If previously paired in HelperMic, the existing authentication token survives Wi-Fi changes. Otherwise the stick displays an eight-digit code after connecting. In Android 0.5.0 select **Wi-Fi** and enter this code under **Pair by code**. Pairing is enabled for 3 minutes, only after the user enters the code in the app. No HelperMic-Setup Wi-Fi connection is required. 
+5. Keep HelperMic's background service running and your hotspot on. When needed, the app sends AI API traffic through the phone's normal network stack (and its VPN, if enabled). Inbound hotspot traffic may still be blocked by Android/VPN policy; this cannot be overridden by ESP32.
+
+The ESP32 only supports 2.4 GHz, not 5 GHz. Firmware `HelperMic-0.5.0.bin` is an application-only update at 0x10000 with erase-all **off**. A full merged image flashes at 0x0000 and replaces ESP32 settings.
+
+
 Голосовой помощник для **M5StickC PLUS2** и Android. Ты записываешь голос на стике; телефон принимает запись по Bluetooth или Wi-Fi, распознаёт русский и, если включён ответ ИИ, отправляет полученный текст в OpenAI-совместимый API. Результат появляется на экране стика.
 
 Настройка находится в Android-приложении на **Kotlin + Jetpack Compose**. Микрофон телефона не используется: разрешения `RECORD_AUDIO` в приложении нет.

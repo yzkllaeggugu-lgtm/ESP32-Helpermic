@@ -61,6 +61,11 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
         manager.selectBluetoothDevice(address)
         announce("Стик выбран. Теперь включи связь")
     }
+    fun pairByCode(code: String) = operation("Сопрягаем стик…") {
+        manager.saveSettings(settings.value.copy(linkTransport = LinkTransport.WIFI))
+        manager.armCodePairing(code)
+        announce("Код принят. Ожидаю стик в течение 3 минут. Оставь точку доступа включённой.")
+    }
     fun inspect() = operation("Ищем HelperMic…") {
         _setupProblem.value = null
         _stick.value = null
