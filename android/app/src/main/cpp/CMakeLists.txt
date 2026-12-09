@@ -28,7 +28,11 @@ set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA OFF CACHE BOOL "" FORCE)
 # ARMv8 baseline is deliberate: do not assume optional dot-product/FP16 instructions.
 if(ANDROID_ABI STREQUAL "arm64-v8a")
-    set(GGML_CPU_ARM_ARCH armv8-a CACHE STRING "" FORCE)
+    # Upstream's informational feature probe invokes clang directly without the
+    # NDK --target argument. Supplying GGML_CPU_ARM_ARCH there makes it probe
+    # x86 with an ARM -march. Apply the baseline to actual cross-compiled targets.
+    set(GGML_CPU_ARM_ARCH "" CACHE STRING "" FORCE)
+    add_compile_options(-march=armv8-a)
 endif()
 FetchContent_MakeAvailable(whisper)
 

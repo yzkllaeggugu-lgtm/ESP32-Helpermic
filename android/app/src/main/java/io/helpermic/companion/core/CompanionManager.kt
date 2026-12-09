@@ -155,12 +155,16 @@ class CompanionManager private constructor(context: Context) {
 
     internal fun stopServer() {
         synchronized(serverMonitor) {
+            synchronized(monitor) {
+                // Close the admission gate before cancelling: an already-read HTTP request
+                // must not start a new inference after the foreground service has stopped.
+                _bridge.update { it.copy(running = false, phase = "Связь выключена", lastDeviceSeenAt = 0) }
+                activeWorker?.cancel()
+            }
             server?.close()
             server = null
         }
-        synchronized(monitor) { activeWorker?.cancel() }
         recognizer.release()
-        _bridge.update { it.copy(running = false, phase = "Связь выключена", lastDeviceSeenAt = 0) }
     }
 
     internal fun reportServiceError(message: String) {
@@ -176,6 +180,7 @@ class CompanionManager private constructor(context: Context) {
         }
         if (request.method == "POST" && request.path == "/v1/jobs") {
             try {
+                if (!_bridge.value.running) return response(503, JSONObject().put("error", "Связь выключена"))
                 WavValidator.validate(request.body)
                 val config = _settings.value
                 readinessError(config)?.let { return response(503, JSONObject().put("error", it)) }
@@ -209,6 +214,7 @@ class CompanionManager private constructor(context: Context) {
         val job: VoiceJob
         val worker: Job
         synchronized(monitor) {
+            check(wav == null || _bridge.value.running) { "Связь выключена. Включите HelperMic на телефоне." }
             check(_bridge.value.activeJob?.status?.finished != false) { "Уже обрабатывается запись. Дождитесь ответа." }
             check(!manual || inbox.size < 10) { "Стик ещё не получил предыдущие ответы. Подключите его." }
             val id = UUID.randomUUID().toString().replace("-", "")

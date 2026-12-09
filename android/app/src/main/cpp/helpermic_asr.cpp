@@ -27,7 +27,11 @@ bool should_abort(void *opaque) {
     const auto status = state->vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
     bool attached = false;
     if (status == JNI_EDETACHED) {
-        if (state->vm->functions->AttachCurrentThread(state->vm, reinterpret_cast<void **>(&env), nullptr) != JNI_OK) return true;
+#ifdef __ANDROID__
+        if (state->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return true;
+#else
+        if (state->vm->AttachCurrentThread(reinterpret_cast<void **>(&env), nullptr) != JNI_OK) return true;
+#endif
         attached = true;
     } else if (status != JNI_OK) return true;
     const bool stop = env->CallBooleanMethod(state->flag, state->get) == JNI_TRUE;
