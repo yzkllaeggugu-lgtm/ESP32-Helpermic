@@ -6,7 +6,7 @@ import org.junit.Test
 
 class AnswerMarkdownTest {
     @Test fun inlineDollarBecomesMarkwonMath() {
-        assertEquals("Расстояние $$s=vt$$.", AnswerMarkdown.normalize("Расстояние \$s=vt\$."))
+        assertEquals("Расстояние \$\$s=vt\$\$.", AnswerMarkdown.normalize("Расстояние \$s=vt\$."))
     }
     @Test fun bracketMathBlockBecomesDisplayMath() {
         assertEquals("Формула\n\$\$\n\\frac{a}{b}\n\$\$\nпосле",
