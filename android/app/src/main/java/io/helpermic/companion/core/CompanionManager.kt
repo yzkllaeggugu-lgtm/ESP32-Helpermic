@@ -1,0 +1,376 @@
+package io.helpermic.companion.core
+
+import android.content.Context
+import android.content.Intent
+import android.os.PowerManager
+import io.helpermic.companion.asr.ModelRepository
+import io.helpermic.companion.asr.OfflineRecognizer
+import io.helpermic.companion.data.AppSettings
+import io.helpermic.companion.data.BridgeState
+import io.helpermic.companion.data.JobStatus
+import io.helpermic.companion.data.RecognitionMode
+import io.helpermic.companion.data.SettingsStore
+import io.helpermic.companion.data.StickInfo
+import io.helpermic.companion.data.VoiceJob
+import io.helpermic.companion.net.ApiUrls
+import io.helpermic.companion.net.BridgeHttpServer
+import io.helpermic.companion.net.DeviceProvisioner
+import io.helpermic.companion.net.OpenAiClient
+import io.helpermic.companion.service.CompanionService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+import java.io.IOException
+import java.util.UUID
+import javax.net.ssl.SSLException
+
+/** Process-wide owner of settings, the authenticated bridge and one audio-processing job. */
+class CompanionManager private constructor(context: Context) {
+    private val app = context.applicationContext
+    private val store = SettingsStore(app)
+    private val modelRepository = ModelRepository(app)
+    private val recognizer = OfflineRecognizer(app)
+    private val api = OpenAiClient()
+    private val provisioner = DeviceProvisioner(app)
+    private val workScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val settingsMutex = Mutex()
+    private val monitor = Any()
+    private val serverMonitor = Any()
+    private val jobs = linkedMapOf<String, VoiceJob>()
+    private val inbox = ArrayDeque<String>()
+    private var activeWorker: Job? = null
+    private var server: BridgeHttpServer? = null
+    private val _settings = MutableStateFlow(store.initial)
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+    private val _bridge = MutableStateFlow(BridgeState(error = store.loadError))
+    val bridge: StateFlow<BridgeState> = _bridge.asStateFlow()
+
+    suspend fun saveSettings(value: AppSettings) = withContext(Dispatchers.IO) {
+        settingsMutex.withLock {
+            val cleaned = cleanSettings(value).copy(paired = _settings.value.paired)
+            validateSettings(cleaned)
+            store.save(cleaned)
+            _settings.value = cleaned
+            _bridge.update { it.copy(error = null) }
+        }
+    }
+
+    suspend fun inspectStick(): StickInfo = provisioner.inspect()
+
+    suspend fun provisionStick(ssid: String, password: String): StickInfo {
+        DeviceProvisioner.validateWifi(ssid, password)
+        // Persist the token before sending it: a killed activity cannot leave an unknown token on the stick.
+        settingsMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val next = _settings.value.copy(hotspotSsid = ssid, hotspotPassword = password)
+                store.save(next)
+                _settings.value = next
+            }
+        }
+        val info = provisioner.provision(ssid, password, store.pairingToken)
+        settingsMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val next = _settings.value.copy(paired = true)
+                store.save(next)
+                _settings.value = next
+            }
+        }
+        return info
+    }
+
+    fun start() {
+        try {
+            _bridge.update { if (!it.running) it.copy(phase = "Запускаю связь…", error = null) else it }
+            app.startForegroundService(Intent(app, CompanionService::class.java))
+        } catch (e: Exception) {
+            reportServiceError("Не удалось запустить связь: ${friendlyError(e)}")
+        }
+    }
+
+    fun stop() {
+        app.stopService(Intent(app, CompanionService::class.java))
+        stopServer()
+    }
+
+    fun clearHistory() = synchronized(monitor) {
+        jobs.entries.removeAll { it.value.status.finished }
+        inbox.clear()
+        _bridge.update {
+            val active = it.activeJob?.takeIf { job -> !job.status.finished }
+            it.copy(
+                history = emptyList(), activeJob = active,
+                error = if (active == null) null else it.error,
+                phase = if (active == null) (if (it.running) "Ожидаю стик" else "Связь выключена") else it.phase,
+            )
+        }
+    }
+
+    suspend fun testApi(): String {
+        val config = _settings.value
+        ApiUrls.base(config.apiBaseUrl)
+        ApiUrls.validateKey(config.apiKey)
+        return api.test(config)
+    }
+
+    /** Optional programmatic diagnostic; the production voice path receives audio from the stick. */
+    suspend fun submitText(text: String): String {
+        val value = text.trim()
+        require(value.isNotEmpty() && value.length <= 6_000) { "Введите от 1 до 6000 символов" }
+        val config = _settings.value
+        if (config.chatEnabled) validateChat(config)
+        start()
+        return enqueue(config, null, value, manual = true)
+    }
+
+    internal suspend fun startServer() = withContext(Dispatchers.IO) {
+        synchronized(serverMonitor) {
+            if (server != null) return@synchronized
+            val created = BridgeHttpServer(store.pairingToken, handler = ::handleRequest,
+                onAuthenticated = { _bridge.update { it.copy(lastDeviceSeenAt = System.currentTimeMillis()) } },
+                onFailure = ::reportServiceError)
+            try {
+                created.start()
+                server = created
+                _bridge.update { it.copy(running = true, phase = "Ожидаю стик", error = null) }
+            } catch (e: Exception) {
+                created.close()
+                throw e
+            }
+        }
+    }
+
+    internal fun stopServer() {
+        synchronized(serverMonitor) {
+            server?.close()
+            server = null
+        }
+        synchronized(monitor) { activeWorker?.cancel() }
+        recognizer.cancel()
+        _bridge.update { it.copy(running = false, phase = "Связь выключена", lastDeviceSeenAt = 0) }
+    }
+
+    internal fun reportServiceError(message: String) {
+        _bridge.update { it.copy(error = message, phase = message) }
+    }
+
+    private fun handleRequest(request: BridgeHttpServer.Request): BridgeHttpServer.Response {
+        if (request.method == "GET" && request.path == "/v1/health") {
+            val reason = readinessError(_settings.value)
+            return response(200, JSONObject().put("protocol", 1).put("ready", reason == null)
+                .put("version", "0.4.0").put("reason", reason ?: "")
+                .put("busy", _bridge.value.activeJob?.status?.finished == false))
+        }
+        if (request.method == "POST" && request.path == "/v1/jobs") {
+            try {
+                WavValidator.validate(request.body)
+                val config = _settings.value
+                readinessError(config)?.let { return response(503, JSONObject().put("error", it)) }
+                val id = enqueue(config, request.body, null, manual = false)
+                return response(202, JSONObject().put("id", id))
+            } catch (e: IllegalStateException) {
+                return response(429, JSONObject().put("error", e.message ?: "Дождитесь предыдущей записи"))
+            } catch (e: IllegalArgumentException) {
+                return response(400, JSONObject().put("error", e.message ?: "Некорректная запись"))
+            }
+        }
+        if (request.method == "GET" && request.path.matches(Regex("/v1/jobs/[0-9a-f]{32}"))) {
+            val id = request.path.substringAfterLast('/')
+            val job = synchronized(monitor) { pruneJobs(); jobs[id] }
+                ?: return response(404, JSONObject().put("error", "Запись не найдена или устарела"))
+            return response(200, wireJob(job))
+        }
+        if (request.method == "GET" && request.path == "/v1/inbox") {
+            val next = synchronized(monitor) { inbox.firstOrNull()?.let { jobs[it] } }
+            return response(200, JSONObject().apply { next?.let { put("job", wireJob(it)) } })
+        }
+        if (request.method == "POST" && request.path.matches(Regex("/v1/inbox/[0-9a-f]{32}/ack"))) {
+            val id = request.path.removePrefix("/v1/inbox/").removeSuffix("/ack")
+            synchronized(monitor) { inbox.remove(id) }
+            return response(200, JSONObject().put("ok", true))
+        }
+        return response(404, JSONObject().put("error", "Unknown endpoint"))
+    }
+
+    private fun enqueue(config: AppSettings, wav: ByteArray?, text: String?, manual: Boolean): String {
+        val job: VoiceJob
+        val worker: Job
+        synchronized(monitor) {
+            check(_bridge.value.activeJob?.status?.finished != false) { "Уже обрабатывается запись. Дождитесь ответа." }
+            check(!manual || inbox.size < 10) { "Стик ещё не получил предыдущие ответы. Подключите его." }
+            val id = UUID.randomUUID().toString().replace("-", "")
+            job = VoiceJob(id, System.currentTimeMillis())
+            jobs[id] = job
+            _bridge.update { it.copy(activeJob = job, phase = job.status.label, error = null) }
+            worker = workScope.launch(start = CoroutineStart.LAZY) { process(job.id, config, wav, text, manual) }
+            activeWorker = worker
+            pruneJobs()
+        }
+        worker.start()
+        return job.id
+    }
+
+    private suspend fun process(id: String, config: AppSettings, wav: ByteArray?, text: String?, manual: Boolean) {
+        val wakeLock = app.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HelperMic:voice-job").apply { setReferenceCounted(false) }
+        try {
+            wakeLock.acquire(300_000)
+            withTimeout(270_000) {
+                val transcript = if (wav != null) {
+                    updateJob(id) { it.copy(status = JobStatus.TRANSCRIBING) }
+                    recognize(id, config, wav)
+                } else text.orEmpty()
+                require(transcript.isNotBlank()) { "Речь не распознана. Поднесите стик ближе и попробуйте ещё раз." }
+                updateJob(id) { it.copy(transcript = clippedUtf8(transcript.trim(), 12_000)) }
+                if (config.chatEnabled) {
+                    updateJob(id) { it.copy(status = JobStatus.THINKING) }
+                    val answer = api.chat(transcript, config)
+                    updateJob(id) { it.copy(status = JobStatus.DONE, answer = clippedUtf8(answer, 24_000)) }
+                } else updateJob(id) { it.copy(status = JobStatus.DONE) }
+            }
+        } catch (_: TimeoutCancellationException) {
+            updateJob(id) { it.copy(status = JobStatus.ERROR, error = "Обработка заняла больше 4,5 минут. Попробуйте короткую запись или модель Tiny.") }
+        } catch (e: CancellationException) {
+            updateJob(id) { it.copy(status = JobStatus.ERROR, error = "Обработка остановлена") }
+            throw e
+        } catch (e: Exception) {
+            updateJob(id) { it.copy(status = JobStatus.ERROR, error = friendlyError(e)) }
+        } finally {
+            if (wakeLock.isHeld) wakeLock.release()
+            synchronized(monitor) {
+                if (manual && jobs[id]?.status?.finished == true && !inbox.contains(id)) inbox.addLast(id)
+                if (_bridge.value.activeJob?.id == id) activeWorker = null
+            }
+        }
+    }
+
+    private suspend fun recognize(id: String, config: AppSettings, wav: ByteArray): String {
+        if (config.recognitionMode == RecognitionMode.API) {
+            updateJob(id) { it.copy(recognitionSource = "Speech API") }
+            try {
+                return api.transcribe(wav, config)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!modelRepository.isInstalled(config.offlineModelId)) throw e
+                updateJob(id) { it.copy(warning = "Сервер распознавания недоступен. Использована локальная модель. ${friendlyError(e)}") }
+            }
+        }
+        updateJob(id) { it.copy(recognitionSource = "Whisper · ${config.offlineModelId}") }
+        return recognizer.transcribe(wav, config.offlineModelId)
+    }
+
+    private fun updateJob(id: String, transform: (VoiceJob) -> VoiceJob) = synchronized(monitor) {
+        val previous = jobs[id] ?: return@synchronized
+        val next = transform(previous)
+        jobs[id] = next
+        _bridge.update { state ->
+            state.copy(
+                activeJob = if (state.activeJob?.id == id) next else state.activeJob,
+                phase = if (state.running || !next.status.finished) next.status.label else "Связь выключена",
+                history = if (next.status.finished) (listOf(next) + state.history.filterNot { it.id == id }).take(20) else state.history,
+                error = next.error.takeIf(String::isNotBlank),
+            )
+        }
+    }
+
+    private fun pruneJobs() {
+        val cutoff = System.currentTimeMillis() - 30 * 60_000
+        val active = _bridge.value.activeJob?.id
+        val visible = _bridge.value.history.map { it.id }.toSet()
+        jobs.entries.removeAll { (id, value) ->
+            id != active && !inbox.contains(id) && value.status.finished &&
+                (value.createdAt < cutoff || (jobs.size > 32 && id !in visible))
+        }
+    }
+
+    private fun readinessError(config: AppSettings): String? = try {
+        validateSettings(config)
+        if (config.recognitionMode == RecognitionMode.OFFLINE && !modelRepository.isInstalled(config.offlineModelId)) {
+            "Скачайте локальную модель в приложении на телефоне"
+        } else null
+    } catch (e: Exception) { e.message ?: "Проверьте настройки приложения" }
+
+    private fun validateSettings(config: AppSettings) {
+        require(config.offlineModelId in ModelRepository.catalog.map { it.id }) { "Неизвестная локальная модель" }
+        if (config.chatEnabled) validateChat(config)
+        if (config.recognitionMode == RecognitionMode.API) {
+            ApiUrls.base(config.sttBaseUrl)
+            ApiUrls.validateKey(config.sttApiKey)
+            require(config.sttModel.isNotBlank() && config.sttModel.length <= 256) { "Введите ID модели распознавания API" }
+        }
+    }
+
+    private fun validateChat(config: AppSettings) {
+        ApiUrls.base(config.apiBaseUrl)
+        ApiUrls.validateKey(config.apiKey)
+        require(config.chatModel.isNotBlank() && config.chatModel.length <= 256) { "Введите точный ID модели в вашем API" }
+    }
+
+    private fun cleanSettings(value: AppSettings) = value.copy(
+        apiBaseUrl = value.apiBaseUrl.trim(), apiKey = value.apiKey.trim(), chatModel = value.chatModel.trim(),
+        sttBaseUrl = value.sttBaseUrl.trim(), sttApiKey = value.sttApiKey.trim(), sttModel = value.sttModel.trim(),
+    )
+
+    private fun wireJob(job: VoiceJob): JSONObject {
+        var transcriptLimit = 4_000
+        var answerLimit = 6_000
+        while (true) {
+            val transcript = clippedUtf8(job.transcript, transcriptLimit)
+            val answer = clippedUtf8(job.answer, answerLimit)
+            val json = JSONObject().put("id", job.id).put("status", job.status.wire)
+                .put("transcript", transcript).put("answer", answer).put("error", clippedUtf8(job.error, 600))
+                .put("source", job.recognitionSource).put("warning", clippedUtf8(job.warning, 600))
+                .put("truncated", transcript != job.transcript || answer != job.answer)
+            if (json.toString().toByteArray(Charsets.UTF_8).size <= 14_000) return json
+            transcriptLimit /= 2
+            answerLimit /= 2
+        }
+    }
+
+    private fun response(status: Int, json: JSONObject) = BridgeHttpServer.Response(status, json.toString())
+
+    companion object {
+        @Volatile private var instance: CompanionManager? = null
+        fun get(context: Context): CompanionManager = instance ?: synchronized(this) {
+            instance ?: CompanionManager(context).also { instance = it }
+        }
+
+        private fun friendlyError(error: Exception): String = when (error) {
+            is SSLException -> "Не удалось проверить HTTPS-сертификат сервера. Проверьте адрес и сертификат."
+            is java.net.SocketTimeoutException -> "Сервер не ответил вовремя. Проверьте интернет и адрес API."
+            is java.net.UnknownHostException -> "Не удалось найти сервер. Проверьте адрес API и подключение к интернету."
+            is java.net.ConnectException -> "Не удалось подключиться к серверу. Проверьте адрес, порт и доступность сети."
+            else -> error.message?.take(500) ?: "Не удалось обработать запись"
+        }
+
+        private fun clippedUtf8(value: String, maxBytes: Int): String {
+            val result = StringBuilder()
+            var used = 0
+            var pos = 0
+            while (pos < value.length) {
+                var cp = Character.codePointAt(value, pos)
+                pos += Character.charCount(cp)
+                if (cp < 32 && cp != 10 && cp != 9) cp = 32
+                val size = when { cp < 128 -> 1; cp < 2048 -> 2; cp < 65536 -> 3; else -> 4 }
+                if (used + size > maxBytes) break
+                result.appendCodePoint(cp)
+                used += size
+            }
+            return result.toString()
+        }
+    }
+}

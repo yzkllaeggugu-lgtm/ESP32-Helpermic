@@ -1,10 +1,16 @@
-name: Build firmware
+name: Build HelperMic
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: helpermic-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
-  build:
+  firmware:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -14,9 +20,45 @@ jobs:
         with:
           path: ~/.platformio
           key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
-      - run: pip install platformio
+      - run: pip install platformio==6.1.18
       - run: pio run
+      - name: Package application and complete flash image
+        run: python scripts/package_firmware.py
       - uses: actions/upload-artifact@v4
         with:
-          name: HelperMic-firmware
-          path: .pio/build/plus2/*.bin
+          name: HelperMic-0.4.0-firmware
+          if-no-files-found: error
+          path: dist/firmware/
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install pinned native toolchain
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
+      - name: Build APK and verify JVM tests and Android lint
+        working-directory: android
+        run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+      - name: Name APK
+        run: |
+          mkdir -p dist/android
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/HelperMic-0.4.0.apk
+          sha256sum dist/android/HelperMic-0.4.0.apk > dist/android/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HelperMic-0.4.0-android
+          if-no-files-found: error
+          path: dist/android/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: HelperMic-0.4.0-checks
+          path: |
+            android/app/build/reports/tests/testDebugUnitTest/
+            android/app/build/reports/lint-results-debug.html

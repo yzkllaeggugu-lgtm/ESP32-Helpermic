@@ -8,7 +8,9 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
-#include <WebServer.h>
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 
@@ -237,310 +239,668 @@ BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D
 p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 -----END CERTIFICATE-----
 )PEM";
-constexpr size_t RATE=16000, LIMIT=RATE*30, CHUNK=320, HEADROOM=1024;
-constexpr uint16_t BG=0x0841, MUTED=0x94B2, LINE=0x3186, UI_BLUE=0x2DDA, UI_RED=0xFA49;
+// The phone protocol deliberately uses HTTP on the hotspot's private LAN.
+// TLS is still verified for the legacy direct-to-API mode.
+constexpr char VERSION[] = "0.4.0";
+constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 320, HEADROOM = 1024;
+constexpr size_t MAX_REPLY = 16384, MAX_SETUP_HEADERS = 1536, MAX_SETUP_BODY = 1536;
+constexpr uint32_t WIFI_RETRY_MS = 10000, HEALTH_INTERVAL_MS = 10000, INBOX_INTERVAL_MS = 2000;
+constexpr uint16_t BG = 0x0841, MUTED = 0x94B2, LINE = 0x3186;
+constexpr uint16_t UI_BLUE = 0x2DDA, UI_RED = 0xFA49, UI_GREEN = 0x65CA;
+
 M5Canvas ui(&M5.Display);
 Preferences prefs;
-WebServer portal(80);
-String ssid, password, base, key, stt, chatModel, extraCA;
-String apPassword, message, title="READY";
-bool answerAI=false, configuring=false, recording=false, busy=false, resultPage=false;
-bool aHeld=false,bHeld=false;
-uint32_t aStart=0,bStart=0,lastDraw=0,lastRetry=0;
-uint8_t *storage=nullptr;
-int16_t *audio=nullptr;
-size_t used=0;
-float level=0;
-std::vector<String> lines;
-size_t topLine=0;
+WiFiServer setupServer(80);
+WiFiClient setupClient;
+String setupHeaders, setupBody, setupMethod, setupPath;
+int setupContentLength = -1;
+uint32_t setupClientStarted = 0, leaveSetupAt = 0;
+bool setupHeadersDone = false;
 
-void header(){
+String ssid, password, base, key, stt, chatModel, extraCA;
+String phoneToken, apPassword, message, title = "READY";
+uint16_t phonePort = 8765;
+bool companionMode = true, answerAI = false, configuring = false;
+bool recording = false, busy = false, resultPage = false, uiReady = false;
+bool aHeld = false, bHeld = false, pendingRecording = false, pendingSetup = false;
+bool wasConnected = false, phoneOnline = false, phoneReady = false;
+uint32_t aStart = 0, bStart = 0, lastDraw = 0, lastRetry = 0, lastHealth = 0, lastInbox = 0;
+String lastInboxId, pendingInboxId, pendingInboxTitle, pendingInboxText, pendingAck;
+uint8_t *storage = nullptr;
+int16_t *audio = nullptr;
+size_t used = 0;
+float level = 0;
+std::vector<String> lines;
+size_t topLine = 0;
+
+enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording };
+enum class JobStage : uint8_t { Connecting, Uploading, Queued, Transcribing, Thinking };
+struct WorkerState {
+  bool active = false, finished = false, success = false, ready = false;
+  JobKind kind = JobKind::Health;
+  JobStage stage = JobStage::Connecting;
+  String result, heading, identifier;
+} worker;
+SemaphoreHandle_t workerMutex = nullptr;
+std::atomic<bool> cancelWorker(false);
+
+bool validToken(const String &token) {
+  if (token.length() != 64) return false;
+  for (size_t i = 0; i < token.length(); ++i)
+    if (!((token[i] >= '0' && token[i] <= '9') || (token[i] >= 'a' && token[i] <= 'f'))) return false;
+  return true;
+}
+bool validWifi(const String &name, const String &pass) {
+  if (name.length() == 0 || name.length() > 32 || pass.length() > 63 || (pass.length() > 0 && pass.length() < 8)) return false;
+  for (size_t i = 0; i < name.length(); ++i) if (name[i] == 0) return false;
+  for (size_t i = 0; i < pass.length(); ++i) if (pass[i] == 0) return false;
+  return true;
+}
+void header() {
   ui.fillSprite(BG);
-  ui.setFont(&fonts::Font0);ui.setTextSize(1);
-  ui.setTextWrap(false,false);ui.setTextColor(MUTED);
-  ui.setCursor(10,8);ui.print("HELPERMIC 0.3.2");
-  ui.setCursor(122,8);
-  ui.setTextColor(WiFi.status()==WL_CONNECTED?0x65CA:MUTED);
-  ui.print(WiFi.status()==WL_CONNECTED?"WiFi OK":"WiFi --");
-  ui.setTextColor(MUTED);ui.setCursor(202,8);
-  ui.printf("%d%%",int(M5.Power.getBatteryLevel()));
-  ui.drawFastHLine(10,22,220,LINE);
+  ui.setFont(&fonts::Font0); ui.setTextSize(1);
+  ui.setTextWrap(false, false); ui.setTextColor(MUTED);
+  ui.setCursor(10, 8); ui.print("HELPERMIC "); ui.print(VERSION);
+  ui.setCursor(122, 8);
+  ui.setTextColor(WiFi.status() == WL_CONNECTED ? UI_GREEN : MUTED);
+  ui.print(WiFi.status() == WL_CONNECTED ? "WiFi OK" : "WiFi --");
+  ui.setTextColor(MUTED); ui.setCursor(202, 8);
+  ui.printf("%d%%", int(M5.Power.getBatteryLevel()));
+  ui.drawFastHLine(10, 22, 220, LINE);
 }
-void footer(const char* label){
-  ui.setFont(&fonts::Font0);ui.setTextSize(1);ui.setTextColor(MUTED);
-  ui.setCursor(10,119);ui.print(label);
+void footer(const char *label) {
+  ui.setFont(&fonts::Font0); ui.setTextSize(1); ui.setTextColor(MUTED);
+  ui.setCursor(10, 119); ui.print(label);
 }
-void draw(){
+void draw() {
+  if (!uiReady) return;
   header();
-  if(configuring){
-    ui.setTextColor(UI_BLUE);ui.setCursor(10,31);ui.print("PHONE SETUP");
-    ui.setTextColor(TFT_WHITE);ui.setCursor(10,47);ui.print("WiFi: HelperMic-Setup");
-    ui.setCursor(10,61);ui.print("Password: "+apPassword);
-    ui.setCursor(10,79);ui.setTextSize(2);ui.print("192.168.4.1");
-    footer("Open address in browser");
-  } else if(resultPage){
-    ui.setTextColor(UI_BLUE);ui.setCursor(10,29);ui.print(title);
-    ui.setTextColor(MUTED);ui.setCursor(184,29);
-    ui.printf("%u/%u",unsigned(topLine+1),unsigned(lines.size()));
-    ui.setFont(&fonts::efontCN_12);ui.setTextSize(1);ui.setTextColor(TFT_WHITE);
-    for(size_t i=0;i<5&&topLine+i<lines.size();++i){
-      ui.setCursor(10,42+i*14);ui.print(lines[topLine+i]);
+  if (configuring) {
+    ui.setTextColor(UI_BLUE); ui.setCursor(10, 31); ui.print("CONNECT IN HELPERMIC APP");
+    ui.setTextColor(TFT_WHITE); ui.setCursor(10, 49); ui.print("WiFi: HelperMic-Setup");
+    ui.setCursor(10, 65); ui.print("Password: "); ui.print(apPassword);
+    ui.setTextColor(MUTED); ui.setCursor(10, 86); ui.print("Setup IP: 192.168.4.1");
+    footer(leaveSetupAt ? "Saved. Enable phone hotspot" : "2.4 GHz hotspot required");
+  } else if (resultPage) {
+    ui.setTextColor(UI_BLUE); ui.setCursor(10, 29); ui.print(title);
+    ui.setTextColor(MUTED); ui.setCursor(184, 29);
+    ui.printf("%u/%u", unsigned(topLine + 1), unsigned(lines.size()));
+    ui.setFont(&fonts::efontCN_12); ui.setTextSize(1); ui.setTextColor(TFT_WHITE);
+    for (size_t i = 0; i < 5 && topLine + i < lines.size(); ++i) {
+      ui.setCursor(10, 42 + i * 14); ui.print(lines[topLine + i]);
     }
     footer("M5 up / hold REC   B down");
   } else {
-    uint16_t accent=recording?UI_RED:UI_BLUE;
-    ui.fillCircle(15,35,4,accent);ui.setTextColor(TFT_WHITE);
-    ui.setCursor(25,31);ui.print(title);
-    if(busy){
-      ui.setCursor(10,49);ui.print(message);
-      for(int i=0;i<5;++i){
-        int h=6+int(20*(0.5f+0.5f*sinf(i*0.9f+millis()*0.008f)));
-        ui.fillRoundRect(87+i*14,81-h/2,7,h,3,UI_BLUE);
+    const uint16_t accent = recording ? UI_RED : UI_BLUE;
+    ui.fillCircle(15, 35, 4, accent); ui.setTextColor(TFT_WHITE);
+    ui.setCursor(25, 31);
+    if (busy || recording) ui.print(title);
+    else if (WiFi.status() != WL_CONNECTED) ui.print("WAITING FOR HOTSPOT");
+    else if (!companionMode) ui.print("READY / DIRECT API");
+    else ui.print(phoneOnline && phoneReady ? "PHONE READY" : phoneOnline ? "CHECK MODEL IN APP" : "OPEN HELPERMIC APP");
+    if (busy) {
+      ui.setCursor(10, 49); ui.print(message);
+      for (int i = 0; i < 5; ++i) {
+        const int h = 6 + int(20 * (0.5f + 0.5f * sinf(i * 0.9f + millis() * 0.008f)));
+        ui.fillRoundRect(87 + i * 14, 81 - h / 2, 7, h, 3, UI_BLUE);
       }
-      footer("Please wait");
+      footer("Hold B: cancel + setup");
     } else {
-      ui.setTextSize(2);ui.setCursor(10,47);ui.printf("%04.1f / 30s",double(used)/RATE);
-      for(int i=0;i<36;i++){
-        int h=recording?2+int(level*(0.25f+0.75f*fabsf(sinf(i*0.7f+millis()*0.008f)))):2;
-        ui.fillRoundRect(12+i*6,84-h/2,3,h,1,accent);
+      ui.setTextSize(2); ui.setCursor(10, 47); ui.printf("%04.1f / 30s", double(used) / RATE);
+      for (int i = 0; i < 36; ++i) {
+        const int h = recording ? 2 + int(level * (0.25f + 0.75f * fabsf(sinf(i * 0.7f + millis() * 0.008f)))) : 2;
+        ui.fillRoundRect(12 + i * 6, 84 - h / 2, 3, h, 1, accent);
       }
-      ui.fillRoundRect(10,103,220,5,2,LINE);
-      int w=int(220.0*used/LIMIT);if(w>0)ui.fillRoundRect(10,103,w,5,2,accent);
-      footer(recording?"Release M5 to send":"Hold M5: REC   Hold B: setup");
+      if (recording) {
+        ui.fillRoundRect(10, 103, 220, 5, 2, LINE);
+        const int w = int(220.0 * used / LIMIT);
+        if (w > 0) ui.fillRoundRect(10, 103, w, 5, 2, accent);
+      } else {
+        ui.setTextSize(1); ui.setTextColor(MUTED); ui.setCursor(10, 101);
+        if (WiFi.status() == WL_CONNECTED) ui.print("PHONE " + WiFi.gatewayIP().toString());
+        else ui.printf("Retry every 10s: %us", unsigned((WIFI_RETRY_MS - min(uint32_t(millis() - lastRetry), WIFI_RETRY_MS)) / 1000));
+      }
+      footer(recording ? "Release M5 to send" : "Hold M5: REC   Hold B: setup");
     }
   }
-  ui.pushSprite(0,0);lastDraw=millis();
+  ui.pushSprite(0, 0); lastDraw = millis();
 }
-void showResult(const String& name,const String& text){
-  recording=false;busy=false;resultPage=true;title=name;
-  lines.clear();topLine=0;String line,word;
-  ui.setFont(&fonts::efontCN_12);ui.setTextSize(1);
-  // Wrap only at UTF-8 character boundaries, preferring spaces.
-  auto flushWord=[&](){
-    if(!word.length())return;
-    String joined=line.length()?line+" "+word:word;
-    if(ui.textWidth(joined.c_str())<=218){line=joined;word="";return;}
-    if(line.length()){lines.push_back(line);line="";}
-    for(size_t j=0;j<word.length();){
-      unsigned char c=word[j];size_t n=c<0x80?1:c<0xe0?2:c<0xf0?3:4;
-      if(j+n>word.length())n=word.length()-j;
-      String ch=word.substring(j,j+n);
-      if(line.length()&&ui.textWidth((line+ch).c_str())>218){lines.push_back(line);line="";}
-      line+=ch;j+=n;
+void showResult(const String &name, const String &text) {
+  recording = false; busy = false; resultPage = true; title = name;
+  lines.clear(); topLine = 0; String line, word;
+  ui.setFont(&fonts::efontCN_12); ui.setTextSize(1);
+  auto flushWord = [&]() {
+    if (word.isEmpty()) return;
+    String joined = line.length() ? line + " " + word : word;
+    if (ui.textWidth(joined.c_str()) <= 218) { line = joined; word = ""; return; }
+    if (line.length()) { lines.push_back(line); line = ""; }
+    for (size_t j = 0; j < word.length();) {
+      const unsigned char c = word[j]; size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+      if (j + n > word.length()) n = word.length() - j;
+      const String ch = word.substring(j, j + n);
+      if (line.length() && ui.textWidth((line + ch).c_str()) > 218) { lines.push_back(line); line = ""; }
+      line += ch; j += n;
     }
-    word="";
+    word = "";
   };
-  for(size_t i=0;i<text.length()&&i<6000;){
-    unsigned char c=text[i];size_t n=c<0x80?1:c<0xe0?2:c<0xf0?3:4;
-    if(i+n>text.length()||i+n>6000)break;
-    if(c=='\r'||c=='\n'||c==' '||c=='\t'){
-      flushWord();
-      if(c=='\n'){lines.push_back(line);line="";}
-    }else word+=text.substring(i,i+n);
-    i+=n;
+  for (size_t i = 0; i < text.length() && i < 6000;) {
+    const unsigned char c = text[i]; const size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+    if (i + n > text.length() || i + n > 6000) break;
+    if (c == '\r' || c == '\n' || c == ' ' || c == '\t') {
+      flushWord(); if (c == '\n') { lines.push_back(line); line = ""; }
+    } else word += text.substring(i, i + n);
+    i += n;
   }
-  flushWord();if(line.length()||lines.empty())lines.push_back(line.length()?line:"(empty)");
+  flushWord();
+  if (line.length() || lines.empty()) lines.push_back(line.length() ? line : "(empty)");
   draw();
 }
-void working(const char* name,const char* detail){
-  busy=true;resultPage=false;title=name;message=detail;draw();
+void error(const String &text) { showResult("ERROR", text); }
+void working(const char *name, const char *detail) {
+  busy = true; resultPage = false; title = name; message = detail; draw();
 }
-void error(const String& s){showResult("ERROR",s);}
-String escapeHtml(String s){
-  s.replace("&","&amp;");s.replace("<","&lt;");s.replace(">","&gt;");
-  s.replace("\"","&quot;");s.replace("'","&#39;");return s;
-}
-bool oneLine(const String& s){return s.indexOf('\r')<0&&s.indexOf('\n')<0;}
-void loadConfig(){
-  ssid=prefs.getString("ssid","");password=prefs.getString("pass","");
-  base=prefs.getString("base","https://api.openai.com/v1");
-  key=prefs.getString("key","");stt=prefs.getString("stt","gpt-4o-mini-transcribe");
-  chatModel=prefs.getString("chat","gpt-4o-mini");answerAI=prefs.getBool("ai",false);
-  extraCA=prefs.getString("ca","");
-}
-String configPage(){
-  String h=R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HelperMic Setup</title><style>
-  *{box-sizing:border-box}body{background:#0b1019;color:#eef3fb;font:16px system-ui,sans-serif;margin:0 auto;padding:24px;max-width:480px}
-  .brand{font-size:12px;letter-spacing:3px;color:#75b9ff;margin-bottom:22px}.counter{font-size:13px;color:#aab8cf;margin:16px 0 8px}.progress{display:flex;gap:6px;margin-bottom:24px}.progress i{height:4px;background:#293448;border-radius:4px;flex:1}.progress i.on{background:#5ca7ff}
-  section{background:#151d2a;border:1px solid #293448;border-radius:18px;padding:20px}section[hidden],button[hidden]{display:none}h1{font-size:25px;margin:0 0 8px}p,small{color:#aab8cf;line-height:1.5}label{display:block;color:#b9c9dd;margin-top:18px;font-size:14px}
-  input,select,textarea,button{width:100%;padding:13px;margin-top:7px;border-radius:10px;border:1px solid #354354;background:#101722;color:#eef3fb;font:inherit}input:focus,textarea:focus{outline:2px solid #5ca7ff}button{background:#287bde;border:0;font-weight:650;cursor:pointer}.nav{display:flex;gap:10px;margin-top:18px}.back{background:#202b3b}details{margin-top:20px;color:#aab8cf;font-size:13px}summary{cursor:pointer}small{display:block;margin-top:8px}.check{display:flex;align-items:center;gap:10px}.check input{width:auto;margin:0}
-  </style></head><body><div class="brand">HELPERMIC / SETUP</div><div class="counter" id="counter">Шаг 1 из 3</div><div class="progress"><i class="on"></i><i></i><i></i></div><form id="form" method="post" action="/save" novalidate><section><h1>Подключение API</h1><p>Куда отправлять голосовые записи?</p>)HTML";
-  h+="<label>API-ключ<input name='k' type='password' maxlength='512' autocomplete='off'"+String(key.length()?"":" required")+" placeholder='"+String(key.length()?"Сохранён; пусто — оставить":"Введите API-ключ")+"'></label>";
-  h+="<label>IP-адрес или URL API<input name='b' maxlength='250' required autocapitalize='none' spellcheck='false' value='"+escapeHtml(base)+"'></label><small>Например, https://api.openai.com/v1 или http://192.168.1.10:8000/v1. Поддерживаются HTTP и HTTPS. Если указать только IP или домен, по умолчанию используется HTTPS. Для HTTP введи http:// явно.</small>";
-  h+="<small>HTTP не шифрует ключ и голосовые записи. Используй его только в доверенной локальной сети.</small><details><summary>Дополнительные настройки HTTPS</summary><label>Корневой сертификат (PEM)<textarea name='ca' rows='4' maxlength='12000'>"+escapeHtml(extraCA)+"</textarea></label><small>Для собственного сервера с частным CA. Сертификат должен соответствовать адресу сервера.</small></details>";
-  h+=R"HTML(</section><section hidden><h1>Модель API</h1><p>Укажи название модели распознавания речи.</p>)HTML";
-  h+="<label>Модель распознавания<input name='t' maxlength='100' required autocapitalize='none' spellcheck='false' value='"+escapeHtml(stt)+"'></label><small>Например: whisper-1 или gpt-4o-mini-transcribe, если провайдер их поддерживает.</small>";
-  h+="<details><summary>Ответы нейросети (необязательно)</summary><label>Режим<select name='ai' id='ai'><option value='0'"+String(answerAI?"":" selected")+">Только распознавание</option><option value='1'"+String(answerAI?" selected":"")+">Распознавание + ответ ИИ</option></select></label><label>Модель ответов<input name='m' maxlength='100' value='"+escapeHtml(chatModel)+"'></label><small>Для ответов используется тот же API-адрес и ключ.</small></details>";
-  h+=R"HTML(</section><section hidden><h1>Точка доступа</h1><p>Введи данные раздачи интернета на телефоне. Используй диапазон 2,4 ГГц.</p>)HTML";
-  h+="<label>Название Wi-Fi (SSID)<input name='s' maxlength='32' required value='"+escapeHtml(ssid)+"'></label>";
-  h+="<label>Пароль точки доступа<input name='p' type='password' maxlength='63' autocomplete='new-password' placeholder='Пусто: прежний пароль для той же сети'></label>";
-  h+=R"HTML(<small>После сохранения включи точку доступа телефона, стик подключится автоматически.</small></section><div class="nav"><button type="button" class="back" id="back" hidden>Назад</button><button type="button" id="next">Далее</button><button type="submit" id="save" hidden>Сохранить</button></div></form><script>
-  const f=document.getElementById('form'),pages=[...f.querySelectorAll('section')],bars=[...document.querySelectorAll('.progress i')],back=document.getElementById('back'),next=document.getElementById('next'),save=document.getElementById('save');let step=0;
-  function show(n){step=n;pages.forEach((p,i)=>p.hidden=i!==n);bars.forEach((b,i)=>b.classList.toggle('on',i<=n));document.getElementById('counter').textContent='Шаг '+(n+1)+' из 3';back.hidden=n===0;next.hidden=n===2;save.hidden=n!==2;window.scrollTo(0,0)}
-  function valid(n){for(const x of pages[n].querySelectorAll('input,select,textarea')){if(!x.checkValidity()){if(x.closest('details'))x.closest('details').open=true;show(n);x.reportValidity();return false}}return true}
-  back.onclick=()=>show(step-1);next.onclick=()=>{if(valid(step))show(step+1)};f.onsubmit=e=>{if(step<2){e.preventDefault();if(valid(step))show(step+1);return}for(let n=0;n<3;n++)if(!valid(n)){e.preventDefault();return}};
-  </script></body></html>)HTML";
-  return h;
-}
-void startPortal(){
-  configuring=true;busy=false;recording=false;resultPage=false;
-  M5.Mic.end();WiFi.disconnect(false,false);WiFi.mode(WIFI_AP);
-  apPassword=String(10000000UL+(esp_random()%90000000UL));
-  if(!WiFi.softAP("HelperMic-Setup",apPassword.c_str())){configuring=false;error("Could not start setup WiFi");return;}
-  portal.on("/",HTTP_GET,[]{portal.sendHeader("Cache-Control","no-store");portal.send(200,"text/html; charset=utf-8",configPage());});
-  portal.on("/save",HTTP_POST,[]{
-    String s=portal.arg("s"),p=portal.arg("p"),b=portal.arg("b"),k=portal.arg("k"),t=portal.arg("t"),m=portal.arg("m"),ca=portal.arg("ca");
-    b.trim();t.trim();m.trim();k.trim();
-    if(b.indexOf("://")<0&&b.length())b="https://"+b;
-    while(b.endsWith("/"))b.remove(b.length()-1);
-    if(b.endsWith("/audio/transcriptions"))b.remove(b.length()-String("/audio/transcriptions").length());
-    bool secure=b.startsWith("https://"), plain=b.startsWith("http://");
-    int schemeLen=secure?8:7;
-    int hostEnd=b.indexOf('/',schemeLen);
-    String host=hostEnd<0?b.substring(schemeLen):b.substring(schemeLen,hostEnd);
-    if(hostEnd<0&&(secure||plain))b+="/v1";
-    if(!k.length())k=key;if(!p.length()&&s==ssid)p=password;
-    bool ai=portal.arg("ai")=="1";
-    if(!s.length()||s.length()>32||p.length()>63||(p.length()&&p.length()<8)||(!secure&&!plain)||!host.length()||b.indexOf(' ')>=0||b.indexOf('?')>=0||b.indexOf('#')>=0||b.length()>250||b.indexOf('@')>=0||!oneLine(b)||!k.length()||k.length()>512||!oneLine(k)||!t.length()||t.length()>100||!oneLine(t)||(ai&&!m.length())||m.length()>100||!oneLine(m)||ca.length()>12000){
-      portal.send(400,"text/plain; charset=utf-8","Invalid settings. Check SSID, password, HTTP/HTTPS URL, key and model.");return;
+
+void loadConfig() {
+  // Older firmwares' direct HTTP/HTTPS API credentials remain usable after upgrade.
+  ssid = prefs.getString("ssid", ""); password = prefs.getString("pass", "");
+  base = prefs.getString("base", "https://api.openai.com/v1");
+  key = prefs.getString("key", ""); stt = prefs.getString("stt", "gpt-4o-mini-transcribe");
+  chatModel = prefs.getString("chat", "gpt-4o-mini"); answerAI = prefs.getBool("ai", false);
+  extraCA = prefs.getString("ca", "");
+  companionMode = !prefs.isKey("base");
+  const String config = prefs.getString("phone_cfg", "");
+  if (config.length() > 0 && config.length() <= MAX_SETUP_BODY) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, config)) {
+      const String s = doc["ssid"] | "", p = doc["password"] | "", token = doc["token"] | "";
+      const int port = doc["phone_port"] | 8765;
+      if (validWifi(s, p) && validToken(token) && port >= 1024 && port <= 65535) {
+        ssid = s; password = p; phoneToken = token; phonePort = uint16_t(port); companionMode = true;
+      }
     }
-    prefs.putString("ssid",s);prefs.putString("pass",p);prefs.putString("base",b);prefs.putString("key",k);
-    prefs.putString("stt",t);prefs.putString("chat",m);prefs.putBool("ai",ai);prefs.putString("ca",ca);
-    portal.send(200,"text/html; charset=utf-8","<meta charset=utf-8><h2>Сохранено!</h2><p>Включи точку доступа телефона. Стик перезапускается.</p>");
-    delay(800);ESP.restart();
-  });
-  portal.onNotFound([](){portal.sendHeader("Location","http://192.168.4.1/");portal.send(302,"text/plain","");});
-  portal.begin();draw();
-}
-bool connectWiFi(uint32_t limit){
-  if(WiFi.status()==WL_CONNECTED)return true;
-  WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);WiFi.begin(ssid.c_str(),password.c_str());
-  uint32_t start=millis();
-  while(WiFi.status()!=WL_CONNECTED&&millis()-start<limit){
-    M5.update();if(millis()-lastDraw>100)draw();delay(30);
   }
-  if(WiFi.status()==WL_CONNECTED){configTime(0,0,"pool.ntp.org","time.google.com");return true;}
-  return false;
 }
-void put16(uint8_t* p,uint16_t n){p[0]=n&255;p[1]=n>>8;}
-void put32(uint8_t* p,uint32_t n){for(int i=0;i<4;i++)p[i]=(n>>(8*i))&255;}
-void wav(uint8_t* h,uint32_t bytes){
-  memcpy(h,"RIFF",4);put32(h+4,bytes+36);memcpy(h+8,"WAVEfmt ",8);put32(h+16,16);
-  put16(h+20,1);put16(h+22,1);put32(h+24,RATE);put32(h+28,RATE*2);
-  put16(h+32,2);put16(h+34,16);memcpy(h+36,"data",4);put32(h+40,bytes);
+
+void resetSetupClient() {
+  setupClient.stop(); setupHeaders = ""; setupBody = "";
+  setupMethod = ""; setupPath = ""; setupContentLength = -1; setupHeadersDone = false;
 }
-bool request(const char* route,const String& contentType,uint8_t* data,size_t n,String& response){
-  if(!connectWiFi(15000)){error("Wi-Fi offline. Enable your phone hotspot or hold B to configure.");return false;}
-  const bool secure=base.startsWith("https://");
-  if(!secure&&!base.startsWith("http://")){error("Invalid API protocol");return false;}
-  if(secure&&time(nullptr)<1700000000){
-    working("CONNECTING","Syncing secure clock");
-    configTime(0,0,"pool.ntp.org","time.google.com");uint32_t t=millis();
-    while(time(nullptr)<1700000000&&millis()-t<12000){delay(100);if(millis()-lastDraw>100)draw();}
-    if(time(nullptr)<1700000000){error("Clock sync failed. Check internet and NTP access.");return false;}
+void setupReply(int code, const String &body) {
+  const char *reason = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" : "Error";
+  setupClient.printf("HTTP/1.1 %d %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %u\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", code, reason, unsigned(body.length()));
+  setupClient.print(body);
+  // TCP's queued bytes are sent before closing; the delayed AP shutdown below
+  // gives the Android client time to consume the response and release Wi-Fi.
+  resetSetupClient();
+}
+void setupError(int code, const char *messageText) {
+  JsonDocument doc; doc["error"] = messageText;
+  String out; serializeJson(doc, out); setupReply(code, out);
+}
+void processSetupRequest() {
+  if (setupMethod == "GET" && setupPath == "/api/info") {
+    JsonDocument doc;
+    doc["protocol"] = 1; doc["device"] = "HelperMic"; doc["version"] = VERSION;
+    doc["device_id"] = WiFi.macAddress(); doc["mode"] = "setup";
+    doc["configured"] = ssid.length() > 0;
+    String out; serializeJson(doc, out); setupReply(200, out); return;
   }
-  WiFiClient plainClient;
-  WiFiClientSecure tlsClient;
+  if (setupMethod != "POST" || setupPath != "/api/provision") { setupError(404, "Use the HelperMic Android app"); return; }
+  if (leaveSetupAt) { setupError(409, "Configuration already saved"); return; }
+  JsonDocument doc;
+  if (deserializeJson(doc, setupBody) || !doc.is<JsonObject>() || !doc["protocol"].is<int>() || doc["protocol"].as<int>() != 1 ||
+      !doc["ssid"].is<const char *>() || !doc["password"].is<const char *>() || !doc["token"].is<const char *>() || !doc["phone_port"].is<int>()) {
+    setupError(400, "Invalid protocol or configuration JSON"); return;
+  }
+  const String s = doc["ssid"].as<String>(), p = doc["password"].as<String>(), token = doc["token"].as<String>();
+  const int port = doc["phone_port"].as<int>();
+  // Reject embedded JSON NULs: Arduino String APIs and Wi-Fi drivers use C strings.
+  if (doc["ssid"].as<JsonString>().size() != s.length() || doc["password"].as<JsonString>().size() != p.length() ||
+      !validWifi(s, p) || !validToken(token) || port < 1024 || port > 65535) {
+    setupError(400, "SSID must be 1-32 bytes, password empty or 8-63 bytes, token 64 lowercase hex characters, port 1024-65535"); return;
+  }
+  JsonDocument clean;
+  clean["ssid"] = s; clean["password"] = p; clean["token"] = token; clean["phone_port"] = port;
+  String stored; serializeJson(clean, stored);
+  // One NVS value makes the settings update atomic if power is interrupted.
+  if (prefs.putString("phone_cfg", stored) != stored.length()) { setupError(500, "Could not save settings"); return; }
+  ssid = s; password = p; phoneToken = token; phonePort = uint16_t(port); companionMode = true;
+  setupReply(200, "{\"ok\":true,\"protocol\":1,\"retry_seconds\":10}");
+  leaveSetupAt = millis() + 1800; draw();
+}
+bool parseSetupHeaders() {
+  const int firstEnd = setupHeaders.indexOf("\r\n"), firstSpace = setupHeaders.indexOf(' ');
+  const int secondSpace = firstSpace < 0 ? -1 : setupHeaders.indexOf(' ', firstSpace + 1);
+  if (firstEnd < 0 || firstSpace < 1 || secondSpace <= firstSpace || secondSpace >= firstEnd) return false;
+  setupMethod = setupHeaders.substring(0, firstSpace);
+  setupPath = setupHeaders.substring(firstSpace + 1, secondSpace);
+  const String version = setupHeaders.substring(secondSpace + 1, firstEnd);
+  if (version != "HTTP/1.1" && version != "HTTP/1.0") return false;
+  String contentType;
+  for (int pos = firstEnd + 2; pos < int(setupHeaders.length()) - 2;) {
+    const int end = setupHeaders.indexOf("\r\n", pos);
+    if (end < 0 || end == pos) break;
+    const int colon = setupHeaders.indexOf(':', pos);
+    if (colon < pos || colon >= end) return false;
+    String name = setupHeaders.substring(pos, colon), value = setupHeaders.substring(colon + 1, end);
+    name.toLowerCase(); value.trim();
+    if (name == "content-length") {
+      if (setupContentLength >= 0 || value.isEmpty() || value.length() > 7) return false;
+      for (size_t i = 0; i < value.length(); ++i) if (value[i] < '0' || value[i] > '9') return false;
+      setupContentLength = value.toInt();
+    } else if (name == "transfer-encoding") return false;
+    else if (name == "content-type") { contentType = value; contentType.toLowerCase(); }
+    pos = end + 2;
+  }
+  if (setupMethod == "POST") {
+    if (setupContentLength <= 0 || !contentType.startsWith("application/json")) return false;
+  } else if (setupMethod == "GET") {
+    if (setupContentLength > 0) return false;
+    setupContentLength = 0;
+  } else return false;
+  return true;
+}
+void handleSetupClient() {
+  if (!setupClient) {
+    resetSetupClient();
+    setupClient = setupServer.available();
+    if (!setupClient) return;
+    setupClient.setNoDelay(true); setupClient.setTimeout(500);
+    setupClientStarted = millis(); setupHeaders.reserve(MAX_SETUP_HEADERS); setupBody.reserve(MAX_SETUP_BODY);
+  }
+  if (millis() - setupClientStarted > 4000) { setupError(408, "Request timed out"); return; }
+  for (int budget = 0; budget < 512 && setupClient.available(); ++budget) {
+    const char c = char(setupClient.read());
+    if (!setupHeadersDone) {
+      if (setupHeaders.length() >= MAX_SETUP_HEADERS) { setupError(413, "Headers too large"); return; }
+      setupHeaders += c;
+      if (setupHeaders.endsWith("\r\n\r\n")) {
+        if (!parseSetupHeaders()) { setupError(400, "Malformed request headers"); return; }
+        if (setupContentLength > int(MAX_SETUP_BODY)) { setupError(413, "Configuration too large"); return; }
+        setupHeadersDone = true;
+        if (setupContentLength == 0) { processSetupRequest(); return; }
+      }
+    } else {
+      setupBody += c;
+      if (int(setupBody.length()) == setupContentLength) { processSetupRequest(); return; }
+    }
+  }
+  if (!setupClient.connected() && !setupClient.available()) resetSetupClient();
+}
+void startStation() {
+  configuring = false; leaveSetupAt = 0; phoneOnline = false; phoneReady = false; wasConnected = false;
+  resetSetupClient(); setupServer.end(); WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA); WiFi.setAutoReconnect(false);
+  lastRetry = millis(); lastHealth = millis() - HEALTH_INTERVAL_MS; lastInbox = millis() - INBOX_INTERVAL_MS;
+  WiFi.begin(ssid.c_str(), password.c_str());
+  resultPage = false; busy = false; title = "WAITING FOR HOTSPOT"; draw();
+}
+void startPortal() {
+  configuring = true; busy = false; recording = false; resultPage = false;
+  pendingRecording = false; pendingSetup = false; leaveSetupAt = 0; aHeld = false; bHeld = false;
+  pendingInboxId = ""; pendingInboxTitle = ""; pendingInboxText = ""; pendingAck = ""; lastInboxId = "";
+  M5.Mic.end(); resetSetupClient(); setupServer.end();
+  WiFi.disconnect(false, false); WiFi.mode(WIFI_AP);
+  apPassword = String(10000000UL + (esp_random() % 90000000UL));
+  if (!WiFi.softAP("HelperMic-Setup", apPassword.c_str())) {
+    configuring = false; error("Could not start setup WiFi. Restart the stick."); return;
+  }
+  setupServer.begin(); setupServer.setNoDelay(true); draw();
+}
+void serviceWifi() {
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected != wasConnected) {
+    wasConnected = connected;
+    phoneOnline = false; phoneReady = false; lastHealth = millis() - HEALTH_INTERVAL_MS;
+    if (connected && !companionMode) configTime(0, 0, "pool.ntp.org", "time.google.com");
+    if (!recording && !busy) draw();
+  }
+  if (!connected && millis() - lastRetry >= WIFI_RETRY_MS) {
+    lastRetry = millis();
+    WiFi.disconnect(false, false); WiFi.begin(ssid.c_str(), password.c_str());
+  }
+}
+
+void put16(uint8_t *p, uint16_t n) { p[0] = n & 255; p[1] = n >> 8; }
+void put32(uint8_t *p, uint32_t n) { for (int i = 0; i < 4; ++i) p[i] = (n >> (8 * i)) & 255; }
+void wav(uint8_t *h, uint32_t bytes) {
+  memcpy(h, "RIFF", 4); put32(h + 4, bytes + 36); memcpy(h + 8, "WAVEfmt ", 8); put32(h + 16, 16);
+  put16(h + 20, 1); put16(h + 22, 1); put32(h + 24, RATE); put32(h + 28, RATE * 2);
+  put16(h + 32, 2); put16(h + 34, 16); memcpy(h + 36, "data", 4); put32(h + 40, bytes);
+}
+// HTTPClient handles chunk framing, while this sink bounds all decoded bodies.
+class ReplyBuffer : public Stream {
+ public:
+  explicit ReplyBuffer(String &out) : out_(out) { out_ = ""; out_.reserve(1024); }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+  size_t write(uint8_t byte) override { return write(&byte, 1); }
+  size_t write(const uint8_t *data, size_t count) override {
+    if (count > MAX_REPLY - out_.length()) { overflow = true; setWriteError(); return 0; }
+    if (!out_.concat(reinterpret_cast<const char *>(data), unsigned(count))) { overflow = true; setWriteError(); return 0; }
+    return count;
+  }
+  bool overflow = false;
+ private:
+  String &out_;
+};
+void setStage(JobStage stage) {
+  xSemaphoreTake(workerMutex, portMAX_DELAY); worker.stage = stage; xSemaphoreGive(workerMutex);
+}
+void finishWorker(bool success, const String &heading, const String &text, bool ready = false, const String &id = "") {
+  xSemaphoreTake(workerMutex, portMAX_DELAY);
+  worker.success = success; worker.heading = heading; worker.result = text; worker.ready = ready; worker.identifier = id; worker.finished = true;
+  xSemaphoreGive(workerMutex);
+}
+bool requestHttp(const String &url, const String &auth, const char *method, const String &contentType,
+                 uint8_t *data, size_t count, String &response, String &detail, int &status,
+                 uint16_t timeout = 10000, bool useExtraCA = false) {
+  if (cancelWorker.load()) { detail = "Cancelled"; return false; }
+  if (WiFi.status() != WL_CONNECTED) { detail = "Wi-Fi offline. Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds."; return false; }
+  const bool secure = url.startsWith("https://");
+  if (!secure && !url.startsWith("http://")) { detail = "Invalid HTTP/HTTPS API URL"; return false; }
+  if (secure && time(nullptr) < 1700000000) {
+    setStage(JobStage::Connecting); configTime(0, 0, "pool.ntp.org", "time.google.com");
+    const uint32_t start = millis();
+    while (time(nullptr) < 1700000000 && millis() - start < 12000 && !cancelWorker.load()) vTaskDelay(pdMS_TO_TICKS(100));
+    if (cancelWorker.load()) { detail = "Cancelled"; return false; }
+    if (time(nullptr) < 1700000000) { detail = "Secure clock sync failed. Check internet and NTP."; return false; }
+  }
+  WiFiClient plain;
+  WiFiClientSecure tls;
   String roots;
-  if(secure){
-    roots=String(ROOTS)+"\n"+extraCA;
-    tlsClient.setCACert(roots.c_str());tlsClient.setHandshakeTimeout(20);
-  }
-  WiFiClient& client=secure?static_cast<WiFiClient&>(tlsClient):plainClient;
-  HTTPClient http;http.setConnectTimeout(15000);http.setTimeout(60000);
+  if (secure) { roots = String(ROOTS) + (useExtraCA ? "\n" + extraCA : ""); tls.setCACert(roots.c_str()); tls.setHandshakeTimeout(15); }
+  WiFiClient &client = secure ? static_cast<WiFiClient &>(tls) : plain;
+  HTTPClient http; http.setConnectTimeout(3500); http.setTimeout(timeout);
   http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-  if(!http.begin(client,base+route)){error("Invalid API URL");return false;}
-  if(key.length())http.addHeader("Authorization","Bearer "+key);
-  http.addHeader("Content-Type",contentType);
-  int status=http.POST(data,n);
-  if(status>0)response=http.getString();
+  if (!http.begin(client, url)) { detail = "Invalid URL"; return false; }
+  if (auth.length()) http.addHeader("Authorization", "Bearer " + auth);
+  http.addHeader("X-HelperMic-Device", WiFi.macAddress());
+  if (contentType.length()) http.addHeader("Content-Type", contentType);
+  if (String(method) == "POST" && count == 0) http.addHeader("Content-Length", "0");
+  status = String(method) == "GET" ? http.GET() : http.POST(data, count);
+  bool readOk = true;
+  if (status > 0) {
+    if (http.getSize() > int(MAX_REPLY)) { readOk = false; detail = "Server reply is too large"; }
+    else {
+      ReplyBuffer sink(response);
+      const int result = http.writeToStream(&sink);
+      if (result < 0 || sink.overflow) { readOk = false; detail = sink.overflow ? "Server reply is too large" : "Incomplete server reply"; }
+    }
+  }
   http.end();
-  if(status<200||status>=300){
-    String detail;
-    if(status>0){JsonDocument j;if(!deserializeJson(j,response))detail=j["error"]["message"]|"";}
-    else detail=HTTPClient::errorToString(status);
-    if(!detail.length())detail=secure?"Check API URL, TLS certificate, key and model.":"Check API URL, server, key and model.";
-    showResult("API ERROR",String("HTTP ")+status+"\n"+detail);return false;
+  if (cancelWorker.load()) { detail = "Cancelled"; return false; }
+  if (!readOk) return false;
+  if (status < 200 || status >= 300) {
+    if (status > 0) {
+      JsonDocument doc;
+      if (!deserializeJson(doc, response)) {
+        if (doc["error"].is<const char *>()) detail = doc["error"].as<String>();
+        else if (doc["error"]["message"].is<const char *>()) detail = doc["error"]["message"].as<String>();
+        else if (doc["message"].is<const char *>()) detail = doc["message"].as<String>();
+      }
+    } else detail = HTTPClient::errorToString(status);
+    if (detail.isEmpty()) detail = "Check address, app service, API key and model.";
+    detail = "HTTP " + String(status) + "\n" + detail;
+    return false;
   }
   return true;
 }
-void sendRecording(){
-  recording=false;M5.Mic.end();level=0;
-  if(used<RATE/4){error("Recording too short.");return;}
-  working("TRANSCRIBING","Uploading voice...");
-  String boundary="HelperMic_"+String(esp_random(),HEX)+String(esp_random(),HEX);
-  String head="--"+boundary+"\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"+stt
-    +"\r\n--"+boundary+"\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nru"
-    +"\r\n--"+boundary+"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
-  String tail="\r\n--"+boundary+"--\r\n";
-  if(head.length()+44>HEADROOM||tail.length()>64){error("Upload header too large");return;}
-  uint8_t* body=storage+HEADROOM-44-head.length();
-  memcpy(body,head.c_str(),head.length());
-  wav(storage+HEADROOM-44,used*2);
-  memcpy(storage+HEADROOM+used*2,tail.c_str(),tail.length());
-  String response;
-  if(!request("/audio/transcriptions","multipart/form-data; boundary="+boundary,body,head.length()+44+used*2+tail.length(),response))return;
+String phoneBase() { return "http://" + WiFi.gatewayIP().toString() + ":" + String(phonePort); }
+bool validJobId(const String &id) {
+  if (id.isEmpty() || id.length() > 80) return false;
+  for (size_t i = 0; i < id.length(); ++i) {
+    const char c = id[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+  }
+  return true;
+}
+void performPhoneRecording() {
+  setStage(JobStage::Uploading);
+  String response, detail; int status = 0;
+  uint8_t *body = storage + HEADROOM - 44; wav(body, used * 2);
+  // The POST is deliberately never retried automatically: it could create a
+  // duplicate paid AI request if the original response was lost.
+  if (!requestHttp(phoneBase() + "/v1/jobs", phoneToken, "POST", "audio/wav", body, used * 2 + 44, response, detail, status, 20000)) {
+    finishWorker(false, "PHONE ERROR", detail); return;
+  }
   JsonDocument doc;
-  if(deserializeJson(doc,response)){error("Invalid transcription JSON");return;}
-  String transcript=doc["text"]|"";
-  transcript.trim();if(!transcript.length()){error("No speech detected");return;}
-  if(!answerAI){showResult("TRANSCRIPT",transcript);return;}
-  working("THINKING","Waiting for AI...");
-  doc.clear();doc["model"]=chatModel;
-  doc["messages"][0]["role"]="system";
-  doc["messages"][0]["content"]="Отвечай на русском. Кратко, по делу, без вступления. Сохраняй важные факты, формулы и необходимые шаги. Используй короткие абзацы, обычный текст, без таблиц и Markdown. Ответ желательно до 700 символов.";
-  doc["messages"][1]["role"]="user";doc["messages"][1]["content"]=transcript;
-  String payload;serializeJson(doc,payload);response="";
-  if(!request("/chat/completions","application/json",(uint8_t*)payload.c_str(),payload.length(),response))return;
-  doc.clear();
-  if(deserializeJson(doc,response)){error("Invalid AI response");return;}
-  String answer=doc["choices"][0]["message"]["content"]|"";
-  if(!answer.length()){error("AI returned no text");return;}
-  showResult("AI ANSWER",answer);
-}
-void beginRecording(){
-  if(!storage){error("PSRAM unavailable");return;}
-  if(!M5.Mic.begin()){error("Microphone failed");return;}
-  used=0;level=0;recording=true;resultPage=false;busy=false;title="RECORDING";draw();
-}
-void setup(){
-  auto cfg=M5.config();M5.begin(cfg);M5.Display.setRotation(1);
-  ui.setColorDepth(16);if(!ui.createSprite(240,135)){M5.Display.print("UI memory error");return;}
-  M5.Speaker.end();M5.Mic.end();
-  storage=(uint8_t*)heap_caps_malloc(HEADROOM+LIMIT*2+64,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-  if(storage)audio=(int16_t*)(storage+HEADROOM);
-  prefs.begin("helpermic",false);loadConfig();WiFi.persistent(false);
-  M5.update();
-  if(!ssid.length()||!key.length()||M5.BtnB.isPressed()){startPortal();return;}
-  working("CONNECTING","Phone hotspot");
-  if(!connectWiFi(20000)){startPortal();return;}
-  busy=false;title="READY";draw();
-}
-void loop(){
-  M5.update();
-  if(configuring){portal.handleClient();delay(5);return;}
-  if(M5.BtnA.wasPressed()){aStart=millis();aHeld=true;}
-  if(M5.BtnB.wasPressed()){bStart=millis();bHeld=true;}
-  if(recording){
-    if(!M5.BtnA.isPressed()||used+CHUNK>LIMIT){
-      aHeld=false;sendRecording();return;
+  if (status != 202 || deserializeJson(doc, response)) { finishWorker(false, "PHONE ERROR", "Invalid job acknowledgement"); return; }
+  const String id = doc["id"] | "";
+  if (!validJobId(id)) { finishWorker(false, "PHONE ERROR", "Invalid job ID"); return; }
+  const String url = phoneBase() + "/v1/jobs/" + id;
+  const uint32_t started = millis(); int consecutiveErrors = 0;
+  while (millis() - started < 300000 && !cancelWorker.load()) {
+    vTaskDelay(pdMS_TO_TICKS(1000)); response = ""; detail = ""; status = 0;
+    if (!requestHttp(url, phoneToken, "GET", "", nullptr, 0, response, detail, status, 6000)) {
+      if (cancelWorker.load()) break;
+      if ((status > 0 && status < 500) || ++consecutiveErrors >= 5) { finishWorker(false, "PHONE ERROR", detail); return; }
+      continue;
     }
-    if(M5.Mic.record(audio+used,CHUNK,RATE)){
-      uint32_t t=millis();
-      while(M5.Mic.isRecording()&&millis()-t<1000)delay(1);
-      if(M5.Mic.isRecording()){M5.Mic.end();error("Microphone timeout");return;}
-      used+=CHUNK;
-      int peak=0;for(size_t i=used-CHUNK;i<used;i++){int v=abs(int(audio[i]));if(v>peak)peak=v;}
-      level=0.65f*level+0.35f*fminf(30.0f,peak/350.0f);
-      if(millis()-lastDraw>=60)draw();
-    }else{M5.Mic.end();error("Microphone capture failed");}
+    consecutiveErrors = 0; doc.clear();
+    if (deserializeJson(doc, response)) { finishWorker(false, "PHONE ERROR", "Invalid job result JSON"); return; }
+    const String state = doc["status"] | "";
+    if (state == "done") {
+      String text = doc["answer"] | "";
+      const bool answer = text.length() > 0;
+      if (!answer) text = doc["transcript"] | "";
+      text.trim();
+      if (text.isEmpty()) finishWorker(false, "NO SPEECH", "No speech detected. Speak closer to the microphone.");
+      else finishWorker(true, answer ? "AI ANSWER" : "TRANSCRIPT", text);
+      return;
+    }
+    if (state == "error") {
+      const String why = doc["error"] | "Phone processing failed";
+      finishWorker(false, "PHONE ERROR", why); return;
+    }
+    if (state == "queued") setStage(JobStage::Queued);
+    else if (state == "transcribing") setStage(JobStage::Transcribing);
+    else if (state == "thinking") setStage(JobStage::Thinking);
+    else { finishWorker(false, "PHONE ERROR", "Unknown job state. Update both app and firmware."); return; }
+  }
+  finishWorker(false, cancelWorker.load() ? "CANCELLED" : "TIMEOUT", cancelWorker.load() ? "Cancelled on stick. Check history in the app." : "Phone processing exceeded 5 minutes. Check the app.");
+}
+void performInbox() {
+  String response, detail; int status = 0;
+  if (!requestHttp(phoneBase() + "/v1/inbox", phoneToken, "GET", "", nullptr, 0, response, detail, status, 3000)) {
+    finishWorker(false, "", ""); return;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, response) || !doc.is<JsonObject>()) { finishWorker(false, "", ""); return; }
+  if (doc["job"].isNull()) { finishWorker(true, "", ""); return; }
+  const String id = doc["job"]["id"] | "";
+  const String state = doc["job"]["status"] | "";
+  if (!validJobId(id) || (state != "done" && state != "error")) { finishWorker(false, "", ""); return; }
+  String text, heading;
+  if (state == "error") { text = doc["job"]["error"] | "Phone processing failed"; heading = "PHONE ERROR"; }
+  else {
+    text = doc["job"]["answer"] | "";
+    heading = text.length() ? "AI ANSWER" : "TRANSCRIPT";
+    if (text.isEmpty()) text = doc["job"]["transcript"] | "";
+    text.trim();
+    if (text.isEmpty()) { text = "No speech detected. Check the phone app."; heading = "NO SPEECH"; }
+  }
+  finishWorker(true, heading, text, false, id);
+}
+void performAcknowledgement(const String &id) {
+  String response, detail; int status = 0;
+  const bool ok = validJobId(id) && requestHttp(phoneBase() + "/v1/inbox/" + id + "/ack", phoneToken,
+      "POST", "", nullptr, 0, response, detail, status, 3000);
+  finishWorker(ok, "", "", false, id);
+}
+void performDirectRecording() {
+  setStage(JobStage::Uploading);
+  const String boundary = "HelperMic_" + String(esp_random(), HEX) + String(esp_random(), HEX);
+  const String head = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + stt
+      + "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nru"
+      + "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
+  const String tail = "\r\n--" + boundary + "--\r\n";
+  if (head.length() + 44 > HEADROOM || tail.length() > 64) { finishWorker(false, "API ERROR", "Upload header too large"); return; }
+  uint8_t *body = storage + HEADROOM - 44 - head.length();
+  memcpy(body, head.c_str(), head.length()); wav(storage + HEADROOM - 44, used * 2);
+  memcpy(storage + HEADROOM + used * 2, tail.c_str(), tail.length());
+  String response, detail; int status = 0;
+  if (!requestHttp(base + "/audio/transcriptions", key, "POST", "multipart/form-data; boundary=" + boundary, body,
+                   head.length() + 44 + used * 2 + tail.length(), response, detail, status, 60000, true)) {
+    finishWorker(false, "API ERROR", detail); return;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, response)) { finishWorker(false, "API ERROR", "Invalid transcription JSON"); return; }
+  String transcript = doc["text"] | ""; transcript.trim();
+  if (transcript.isEmpty()) { finishWorker(false, "NO SPEECH", "No speech detected"); return; }
+  if (!answerAI) { finishWorker(true, "TRANSCRIPT", transcript); return; }
+  setStage(JobStage::Thinking);
+  doc.clear(); doc["model"] = chatModel; doc["max_tokens"] = 512; doc["stream"] = false;
+  doc["messages"][0]["role"] = "system";
+  doc["messages"][0]["content"] = "Отвечай на русском. Кратко, по делу, без вступления. Сохраняй важные факты, формулы и необходимые шаги. Короткие абзацы, обычный текст, без таблиц и Markdown. До 700 символов.";
+  doc["messages"][1]["role"] = "user"; doc["messages"][1]["content"] = transcript;
+  String payload; serializeJson(doc, payload); response = ""; detail = "";
+  if (!requestHttp(base + "/chat/completions", key, "POST", "application/json", reinterpret_cast<uint8_t *>(const_cast<char *>(payload.c_str())), payload.length(), response, detail, status, 60000, true)) {
+    finishWorker(false, "API ERROR", detail); return;
+  }
+  doc.clear();
+  if (deserializeJson(doc, response)) { finishWorker(false, "API ERROR", "Invalid AI JSON"); return; }
+  String answer = doc["choices"][0]["message"]["content"] | ""; answer.trim();
+  if (answer.isEmpty()) finishWorker(false, "API ERROR", "AI returned no text");
+  else finishWorker(true, "AI ANSWER", answer);
+}
+void workerTask(void *) {
+  xSemaphoreTake(workerMutex, portMAX_DELAY); const JobKind kind = worker.kind; const String id = worker.identifier; xSemaphoreGive(workerMutex);
+  if (kind == JobKind::Health) {
+    String response, detail; int status = 0;
+    bool ok = requestHttp(phoneBase() + "/v1/health", phoneToken, "GET", "", nullptr, 0, response, detail, status, 3000);
+    JsonDocument doc;
+    if (ok) ok = !deserializeJson(doc, response) && doc["protocol"].as<int>() == 1;
+    finishWorker(ok, "", "", ok && (doc["ready"] | false));
+  } else if (kind == JobKind::Inbox) performInbox();
+  else if (kind == JobKind::Acknowledge) performAcknowledgement(id);
+  else if (companionMode) performPhoneRecording();
+  else performDirectRecording();
+  vTaskDelete(nullptr);
+}
+bool workerActive() {
+  xSemaphoreTake(workerMutex, portMAX_DELAY); const bool active = worker.active; xSemaphoreGive(workerMutex); return active;
+}
+void startWorker(JobKind kind, const String &id = "") {
+  cancelWorker.store(false);
+  xSemaphoreTake(workerMutex, portMAX_DELAY);
+  worker.active = true; worker.finished = false; worker.success = false; worker.ready = false;
+  worker.kind = kind; worker.stage = JobStage::Uploading; worker.result = ""; worker.heading = ""; worker.identifier = id;
+  xSemaphoreGive(workerMutex);
+  if (xTaskCreate(workerTask, "helpermic-net", 16384, nullptr, 1, nullptr) != pdPASS)
+    finishWorker(false, "MEMORY ERROR", "Could not start network worker. Restart the stick.");
+}
+void serviceWorker() {
+  bool finished, success, ready; JobKind kind; JobStage stage; String result, heading, id;
+  xSemaphoreTake(workerMutex, portMAX_DELAY);
+  if (!worker.active) { xSemaphoreGive(workerMutex); return; }
+  finished = worker.finished; kind = worker.kind; stage = worker.stage;
+  success = worker.success; ready = worker.ready;
+  if (finished) { result = worker.result; heading = worker.heading; id = worker.identifier; worker.result = ""; worker.heading = ""; worker.identifier = ""; worker.active = false; }
+  xSemaphoreGive(workerMutex);
+  if (!finished) {
+    if (kind == JobKind::Recording && !pendingSetup) {
+      switch (stage) {
+        case JobStage::Connecting: title = "CONNECTING"; message = "Secure clock / network"; break;
+        case JobStage::Uploading: title = "SENDING VOICE"; message = companionMode ? "Sending to phone..." : "Sending to API..."; break;
+        case JobStage::Queued: title = "QUEUED"; message = "Waiting for phone..."; break;
+        case JobStage::Transcribing: title = "TRANSCRIBING"; message = "Recognizing speech..."; break;
+        case JobStage::Thinking: title = "THINKING"; message = "Waiting for AI..."; break;
+      }
+    }
     return;
   }
-  if(aHeld&&M5.BtnA.isPressed()&&millis()-aStart>=350){aHeld=false;beginRecording();return;}
-  if(bHeld&&M5.BtnB.isPressed()&&millis()-bStart>=5000){bHeld=false;startPortal();return;}
-  if(M5.BtnA.wasReleased()&&aHeld){aHeld=false;if(resultPage&&topLine){--topLine;draw();}}
-  if(M5.BtnB.wasReleased()&&bHeld){bHeld=false;if(resultPage&&topLine+5<lines.size()){++topLine;draw();}}
-  if(WiFi.status()!=WL_CONNECTED&&millis()-lastRetry>=15000){lastRetry=millis();WiFi.reconnect();}
-  if(millis()-lastDraw>=1500)draw();
+  if (pendingSetup) { pendingSetup = false; pendingRecording = false; busy = false; startPortal(); return; }
+  if (kind == JobKind::Recording) { showResult(heading, result); return; }
+  if (kind == JobKind::Health) { phoneOnline = success; phoneReady = ready; }
+  if (kind == JobKind::Inbox && success && id.length()) {
+    if (id == lastInboxId) pendingAck = id;
+    else { pendingInboxId = id; pendingInboxTitle = heading; pendingInboxText = result; }
+  }
+  if (kind == JobKind::Acknowledge && success && pendingAck == id) pendingAck = "";
+  if (pendingRecording) { pendingRecording = false; startWorker(JobKind::Recording); }
+  else if (!recording && !resultPage) draw();
+}
+void serviceInboxDisplay() {
+  if (pendingInboxId.isEmpty() || recording || busy || pendingSetup || configuring) return;
+  lastInboxId = pendingInboxId; pendingAck = pendingInboxId; pendingInboxId = "";
+  showResult(pendingInboxTitle, pendingInboxText);
+  pendingInboxTitle = ""; pendingInboxText = "";
+}
+void sendRecording() {
+  recording = false; M5.Mic.end(); level = 0;
+  if (used < RATE / 4) { error("Recording too short. Hold M5 while speaking."); return; }
+  if (WiFi.status() != WL_CONNECTED) { error("Enable the phone hotspot (2.4 GHz). The stick retries every 10 seconds. Hold B for setup."); return; }
+  working("SENDING VOICE", companionMode ? "Sending to phone..." : "Sending to API...");
+  if (workerActive()) pendingRecording = true;
+  else startWorker(JobKind::Recording);
+}
+void beginRecording() {
+  if (busy || pendingSetup) return;
+  if (!storage) { error("PSRAM unavailable"); return; }
+  if (!M5.Mic.begin()) { error("Microphone failed"); return; }
+  used = 0; level = 0; recording = true; resultPage = false; title = "RECORDING"; draw();
+}
+void setup() {
+  auto cfg = M5.config(); M5.begin(cfg); M5.Display.setRotation(1);
+  ui.setColorDepth(16); uiReady = ui.createSprite(240, 135) != nullptr;
+  M5.Speaker.end(); M5.Mic.end();
+  if (!uiReady) { M5.Display.fillScreen(TFT_BLACK); M5.Display.setTextColor(TFT_WHITE); M5.Display.print("UI memory error. Restart."); return; }
+  workerMutex = xSemaphoreCreateMutex();
+  if (!workerMutex) { uiReady = false; M5.Display.print("Mutex memory error. Restart."); return; }
+  storage = reinterpret_cast<uint8_t *>(heap_caps_malloc(HEADROOM + LIMIT * 2 + 64, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (storage) audio = reinterpret_cast<int16_t *>(storage + HEADROOM);
+  if (!prefs.begin("helpermic", false)) { error("Settings memory unavailable. Restart the stick."); uiReady = false; return; }
+  loadConfig(); WiFi.persistent(false); M5.update();
+  if (ssid.isEmpty() || (companionMode && !validToken(phoneToken)) || M5.BtnB.isPressed()) startPortal();
+  else startStation();
+}
+void loop() {
+  M5.update();
+  if (!uiReady) { delay(100); return; }
+  if (configuring) {
+    handleSetupClient();
+    if (leaveSetupAt && int32_t(millis() - leaveSetupAt) >= 0) startStation();
+    if (millis() - lastDraw >= 1000) draw();
+    delay(2); return;
+  }
+  serviceWifi(); serviceWorker(); serviceInboxDisplay();
+  if (configuring) return;
+  if (M5.BtnA.wasPressed()) { aStart = millis(); aHeld = !busy; }
+  if (M5.BtnB.wasPressed()) { bStart = millis(); bHeld = true; }
+  if (recording) {
+    if (!M5.BtnA.isPressed() || used + CHUNK > LIMIT) { aHeld = false; sendRecording(); return; }
+    if (M5.Mic.record(audio + used, CHUNK, RATE)) {
+      const uint32_t started = millis();
+      while (M5.Mic.isRecording() && millis() - started < 1000) delay(1);
+      if (M5.Mic.isRecording()) { M5.Mic.end(); error("Microphone timeout"); return; }
+      used += CHUNK;
+      int peak = 0;
+      for (size_t i = used - CHUNK; i < used; ++i) { const int v = abs(int(audio[i])); if (v > peak) peak = v; }
+      level = 0.65f * level + 0.35f * fminf(30.0f, peak / 350.0f);
+      if (millis() - lastDraw >= 60) draw();
+    } else { M5.Mic.end(); error("Microphone capture failed"); }
+    return;
+  }
+  if (!busy && aHeld && M5.BtnA.isPressed() && millis() - aStart >= 350) { aHeld = false; beginRecording(); return; }
+  if (bHeld && M5.BtnB.isPressed() && millis() - bStart >= 5000) {
+    bHeld = false; aHeld = false;
+    if (workerActive()) { pendingSetup = true; pendingRecording = false; cancelWorker.store(true); working("CANCELLING", "Waiting for network..."); }
+    else startPortal();
+    return;
+  }
+  if (M5.BtnA.wasReleased() && aHeld) { aHeld = false; if (resultPage && topLine) { --topLine; draw(); } }
+  if (M5.BtnB.wasReleased() && bHeld) { bHeld = false; if (resultPage && topLine + 5 < lines.size()) { ++topLine; draw(); } }
+  if (!busy && !recording && !workerActive() && companionMode && WiFi.status() == WL_CONNECTED) {
+    if (millis() - lastHealth >= HEALTH_INTERVAL_MS) { lastHealth = millis(); startWorker(JobKind::Health); }
+    else if (millis() - lastInbox >= INBOX_INTERVAL_MS) {
+      lastInbox = millis();
+      if (pendingAck.length()) startWorker(JobKind::Acknowledge, pendingAck);
+      else startWorker(JobKind::Inbox);
+    }
+  }
+  if (millis() - lastDraw >= (busy ? 60u : 1000u)) draw();
   delay(5);
 }

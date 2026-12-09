@@ -1,0 +1,606 @@
+package io.helpermic.companion
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.helpermic.companion.asr.ModelRepository
+import io.helpermic.companion.data.*
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
+
+private val Ink = Color(0xFF0B100E)
+private val Panel = Color(0xFF141C17)
+private val Raised = Color(0xFF1D2821)
+private val Lime = Color(0xFFC6F57B)
+private val Cream = Color(0xFFF3F5E9)
+private val Muted = Color(0xFF98A99C)
+private val Outline = Color(0xFF2C3930)
+private val Warm = Color(0xFFFFCC8A)
+private val Danger = Color(0xFFFFA99B)
+
+class MainActivity : ComponentActivity() {
+    private val model: HelperViewModel by viewModels()
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent { HelperTheme { HelperApp(model) } }
+    }
+}
+
+@Composable
+private fun HelperTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Lime, onPrimary = Ink, secondary = Muted, background = Ink,
+            onBackground = Cream, surface = Panel, onSurface = Cream,
+            surfaceVariant = Raised, onSurfaceVariant = Muted, outline = Outline,
+            error = Danger, onError = Ink,
+        ),
+        typography = Typography(
+            headlineLarge = MaterialTheme.typography.headlineLarge.copy(fontSize = 34.sp, lineHeight = 38.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-1).sp),
+            titleLarge = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold, letterSpacing = (-0.5).sp),
+            bodyLarge = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
+            labelLarge = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+        ),
+        content = content,
+    )
+}
+
+private enum class Tab(val title: String, val icon: ImageVector) {
+    DEVICE("Стик", Icons.Rounded.Wifi), SPEECH("Речь", Icons.Rounded.GraphicEq),
+    API("API", Icons.Rounded.Tune), HISTORY("История", Icons.Rounded.History)
+}
+
+@Composable
+private fun HelperApp(vm: HelperViewModel) {
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val bridge by vm.bridge.collectAsStateWithLifecycle()
+    val operation by vm.operation.collectAsStateWithLifecycle()
+    val download by vm.download.collectAsStateWithLifecycle()
+    val revision by vm.modelRevision.collectAsStateWithLifecycle()
+    val stick by vm.stick.collectAsStateWithLifecycle()
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var showHelp by rememberSaveable { mutableStateOf(false) }
+    var importId by rememberSaveable { mutableStateOf("base-q5_1") }
+    val snackbar = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { vm.start() }
+    val importFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.importModel(importId, uri)
+    }
+    fun startBridge() {
+        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        else vm.start()
+    }
+    LaunchedEffect(vm) { vm.notice.collect { snackbar.showSnackbar(it, duration = SnackbarDuration.Long) } }
+    Scaffold(
+        containerColor = Ink,
+        snackbarHost = { SnackbarHost(snackbar) },
+        topBar = {
+            Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 24.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(33.dp).clip(RoundedCornerShape(11.dp)).background(Lime), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.GraphicEq, null, tint = Ink, modifier = Modifier.size(22.dp))
+                }
+                Text("helpermic", Modifier.padding(start = 9.dp), fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.8).sp)
+                Spacer(Modifier.weight(1f))
+                Text("0.4", color = Muted, fontSize = 12.sp)
+                IconButton(onClick = { showHelp = true }, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.HelpOutline, "Как пользоваться", tint = Muted, modifier = Modifier.size(21.dp))
+                }
+            }
+        },
+        bottomBar = {
+            NavigationBar(containerColor = Ink, tonalElevation = 0.dp) {
+                Tab.entries.forEachIndexed { index, item ->
+                    NavigationBarItem(
+                        selected = tab == index, onClick = { tab = index },
+                        icon = { Icon(item.icon, null, modifier = Modifier.size(22.dp)) },
+                        label = { Text(item.title, fontSize = 11.sp) },
+                        colors = NavigationBarItemDefaults.colors(selectedIconColor = Lime, selectedTextColor = Lime,
+                            indicatorColor = Raised, unselectedIconColor = Muted, unselectedTextColor = Muted),
+                    )
+                }
+            }
+        },
+    ) { padding ->
+        Box(Modifier.padding(padding).fillMaxSize().imePadding(), contentAlignment = Alignment.TopCenter) {
+            Column(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
+                if (operation != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Lime, trackColor = Raised)
+                when (Tab.entries[tab]) {
+                    Tab.DEVICE -> DeviceScreen(settings, bridge, operation, stick, vm,
+                        onStart = { startBridge() }, onSpeech = { tab = 1 }, onHistory = { tab = 3 })
+                    Tab.SPEECH -> SpeechScreen(settings, download, revision, vm, onImport = { id ->
+                        importId = id; importFile.launch(arrayOf("application/octet-stream", "*/*"))
+                    })
+                    Tab.API -> ApiScreen(settings, operation, vm)
+                    Tab.HISTORY -> HistoryScreen(bridge.history, vm::clearHistory)
+                }
+            }
+        }
+    }
+    if (showHelp) AlertDialog(
+        onDismissRequest = { showHelp = false },
+        title = { Text("Всё начинается со стика") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text("Удерживай большую M5, пока говоришь. Отпусти — запись уйдёт на телефон, а текст или ответ появится на стике.")
+                Text("Короткое M5 — прокрутка вверх. Маленькая B — вниз. Удержание B 5 секунд — настройка подключения.")
+                Text("Телефон держит точку доступа и обрабатывает звук в фоне. После настройки оставь связь включённой. Для работы без интернета отключи ответ ИИ и скачай модель речи.")
+                Text("Яндекс-клавиатура не принимает запись стика через публичный API. Локальный Whisper работает с самой записью; микрофон телефона приложению не нужен.", color = Muted)
+                Text("HelperMic 0.4.0 · Android 10+ · ARM64\nWhisper.cpp / GGML — MIT. Модели Whisper — MIT. Лицензии включены в APK.", fontSize = 12.sp, color = Muted)
+            }
+        },
+        confirmButton = { TextButton(onClick = { showHelp = false }) { Text("Понятно") } },
+    )
+}
+
+@Composable
+private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: String?, stick: String?, vm: HelperViewModel,
+                         onStart: () -> Unit, onSpeech: () -> Unit, onHistory: () -> Unit) {
+    val context = LocalContext.current
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(bridge.running) { while (true) { now = System.currentTimeMillis(); delay(2000) } }
+    val connected = bridge.running && bridge.lastDeviceSeenAt > 0 && now - bridge.lastDeviceSeenAt < 25_000
+    val processing = bridge.activeJob?.status?.finished == false
+    val modelReady = vm.models.isInstalled(settings.offlineModelId)
+    var setupOpen by rememberSaveable(settings.paired) { mutableStateOf(!settings.paired) }
+    LazyColumn(contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 14.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        item {
+            Eyebrow("ТВОЙ ГОЛОС. ТВОЙ ПОМОЩНИК.")
+            Text(if (settings.paired) "Маленький стик.\nБольшие идеи." else "Начнём\nс подключения.",
+                style = MaterialTheme.typography.headlineLarge, modifier = Modifier.padding(top = 9.dp, bottom = 4.dp))
+        }
+        item {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
+                .background(Brush.linearGradient(listOf(Color(0xFF263B28), Color(0xFF18261D), Panel))).padding(22.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusPill(if (connected) "СТИК НА СВЯЗИ" else if (bridge.running) "ЖДЁМ СТИК" else "СВЯЗЬ ВЫКЛЮЧЕНА", connected)
+                    Spacer(Modifier.weight(1f))
+                    Icon(Icons.Rounded.Sensors, null, tint = Lime, modifier = Modifier.size(22.dp))
+                }
+                Waveform(processing, Modifier.fillMaxWidth().height(104.dp).padding(vertical = 16.dp))
+                Text(if (processing) bridge.activeJob!!.status.label else if (connected) "Можно говорить" else if (bridge.running) "Включи точку доступа" else "Телефон — на подхвате",
+                    style = MaterialTheme.typography.titleLarge)
+                Text(if (processing) "Запись со стика обрабатывается на телефоне" else if (connected) "Зажми M5 на стике. Говори. Отпусти." else if (bridge.running) "Стик ищет сохранённую сеть каждые 10 секунд" else "Включи связь, чтобы принимать записи со стика",
+                    color = Muted, fontSize = 13.sp, lineHeight = 19.sp, modifier = Modifier.padding(top = 7.dp, bottom = 20.dp))
+                Button(onClick = if (bridge.running) vm::stop else onStart, modifier = Modifier.fillMaxWidth().height(52.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = if (bridge.running) Raised else Lime, contentColor = if (bridge.running) Cream else Ink),
+                    shape = RoundedCornerShape(17.dp), enabled = operation == null) {
+                    Icon(if (bridge.running) Icons.Rounded.Stop else Icons.Rounded.PlayArrow, null, modifier = Modifier.size(21.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (bridge.running) "Остановить связь" else "Включить связь")
+                }
+            }
+        }
+        if (bridge.error != null) item { NoticeCard(bridge.error!!, Icons.Rounded.ErrorOutline, Danger) }
+        if (!modelReady && settings.recognitionMode == RecognitionMode.OFFLINE) item {
+            SurfaceCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Download, null, tint = Warm)
+                    Column(Modifier.weight(1f).padding(horizontal = 13.dp)) {
+                        Text("Скачай модель речи", fontWeight = FontWeight.SemiBold)
+                        Text("Один раз — дальше без интернета", fontSize = 12.sp, color = Muted, modifier = Modifier.padding(top = 4.dp))
+                    }
+                    IconButton(onClick = onSpeech) { Icon(Icons.AutoMirrored.Rounded.ArrowForward, "Выбрать модель", tint = Lime) }
+                }
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                MetricCard("РАСПОЗНАВАНИЕ", if (settings.recognitionMode == RecognitionMode.OFFLINE) "На телефоне" else "Через API", Icons.Rounded.Memory, Modifier.weight(1f), onSpeech)
+                MetricCard("ОТВЕТ ИИ", if (settings.chatEnabled) "Включён" else "Только текст", Icons.Rounded.AutoAwesome, Modifier.weight(1f))
+            }
+        }
+        item {
+            SurfaceCard {
+                Row(Modifier.fillMaxWidth().clickable { setupOpen = !setupOpen }, verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.WifiTethering, null, tint = Lime)
+                    Column(Modifier.weight(1f).padding(horizontal = 13.dp)) {
+                        Text(if (settings.paired) "Подключение стика" else "Первая настройка", fontWeight = FontWeight.SemiBold)
+                        Text(if (settings.paired) settings.hotspotSsid else "Три шага — и готово", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                    }
+                    Icon(if (setupOpen) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, "Настройка", tint = Muted)
+                }
+                AnimatedVisibility(setupOpen) {
+                    SetupContent(settings, operation, stick, vm, openWifi = { openSettings(context, Settings.ACTION_WIFI_SETTINGS, vm) },
+                        openHotspot = { openSettings(context, "android.settings.TETHER_SETTINGS", vm) })
+                }
+            }
+        }
+        if (bridge.running) item {
+            TextButton(onClick = { openSettings(context, "android.settings.TETHER_SETTINGS", vm) }, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Rounded.WifiTethering, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(7.dp)); Text("Открыть настройки точки доступа")
+            }
+        }
+        val last = bridge.history.firstOrNull()
+        if (last != null) item {
+            Column {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Последняя запись", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = onHistory) { Text("Все") }
+                }
+                JobCard(last, compact = true)
+            }
+        }
+        item { Text("Настройки — здесь. Запись и ответы — на стике.", color = Muted, fontSize = 12.sp, modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) }
+    }
+}
+
+@Composable
+private fun SetupContent(settings: AppSettings, operation: String?, stick: String?, vm: HelperViewModel,
+                         openWifi: () -> Unit, openHotspot: () -> Unit) {
+    var ssid by rememberSaveable(settings.hotspotSsid) { mutableStateOf(settings.hotspotSsid) }
+    var password by remember(settings.hotspotPassword) { mutableStateOf(settings.hotspotPassword) }
+    Column(Modifier.padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(15.dp)) {
+        SetupStep("01", "Подключись к стику", "Удерживай B на стике 5 секунд. Подключи телефон к HelperMic-Setup. Пароль показан на экране стика.")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = openWifi, modifier = Modifier.weight(1f)) { Text("Wi-Fi телефона", fontSize = 12.sp) }
+            OutlinedButton(onClick = vm::inspect, enabled = operation == null, modifier = Modifier.weight(1f)) { Text("Найти стик", fontSize = 12.sp) }
+        }
+        if (stick != null) Text("✓ $stick", color = Lime, fontSize = 12.sp)
+        HorizontalDivider(color = Outline)
+        SetupStep("02", "Передай свою точку доступа", "Введи имя и пароль точки доступа телефона. Стик сохранит их и будет пробовать подключиться каждые 10 секунд.")
+        Input("Имя точки доступа · SSID", ssid, { ssid = it }, placeholder = "My phone")
+        Input("Пароль точки доступа", password, { password = it }, secret = true, placeholder = "Не меньше 8 символов")
+        Button(onClick = { vm.provision(ssid, password) }, enabled = operation == null && ssid.isNotBlank(), modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+            Text("Передать настройки стику")
+        }
+        HorizontalDivider(color = Outline)
+        SetupStep("03", "Включи раздачу интернета", "Отключись от сети стика и включи точку доступа 2,4 ГГц с теми же данными. Затем нажми «Включить связь» в HelperMic.")
+        OutlinedButton(onClick = openHotspot, modifier = Modifier.fillMaxWidth()) { Text("Настройки точки доступа") }
+        Text("Телефон включает точку доступа через системные настройки. При смене имени или пароля повтори шаги 1–2.", color = Muted, fontSize = 11.sp, lineHeight = 16.sp)
+    }
+}
+
+@Composable
+private fun SpeechScreen(settings: AppSettings, download: DownloadState, revision: Int, vm: HelperViewModel, onImport: (String) -> Unit) {
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    var mode by remember(settings.recognitionMode) { mutableStateOf(settings.recognitionMode) }
+    var sttUrl by remember(settings.sttBaseUrl) { mutableStateOf(settings.sttBaseUrl) }
+    var sttKey by remember(settings.sttApiKey) { mutableStateOf(settings.sttApiKey) }
+    var sttModel by remember(settings.sttModel) { mutableStateOf(settings.sttModel) }
+    LazyColumn(contentPadding = PaddingValues(22.dp, 14.dp, 22.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        item {
+            Eyebrow("СЛЫШИТ СТИК. ПОНИМАЕТ ТЕЛЕФОН.")
+            Text("Речь становится\nтекстом.", style = MaterialTheme.typography.headlineLarge, modifier = Modifier.padding(top = 9.dp))
+            Text("Русский язык включён. Модель работает прямо на телефоне — сервер и GPU не нужны.", color = Muted,
+                fontSize = 14.sp, lineHeight = 21.sp, modifier = Modifier.padding(top = 13.dp))
+        }
+        item { NoticeCard("Для шёпота держи микрофон стика ближе. Точность зависит от шума и громкости; начни с Whisper Base.", Icons.Rounded.GraphicEq, Lime) }
+        items(ModelRepository.catalog, key = { it.id }) { spec ->
+            val installed = remember(spec.id, revision, download.active) { vm.models.isInstalled(spec.id) }
+            val selected = settings.offlineModelId == spec.id
+            val downloading = download.active && download.id == spec.id
+            Surface(shape = RoundedCornerShape(24.dp), color = Panel, border = BorderStroke(1.dp, if (selected) Lime.copy(alpha = 0.55f) else Outline)) {
+                Column(Modifier.padding(21.dp).animateContentSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(43.dp).clip(RoundedCornerShape(14.dp)).background(if (selected) Lime else Raised), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.Memory, null, tint = if (selected) Ink else Muted)
+                        }
+                        Column(Modifier.weight(1f).padding(start = 13.dp)) {
+                            Text(spec.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text(if (spec.id.startsWith("base")) "Основной вариант" else "Меньше и быстрее", color = Muted, fontSize = 12.sp)
+                        }
+                        if (selected) Icon(Icons.Rounded.CheckCircle, "Выбрана", tint = Lime, modifier = Modifier.size(21.dp))
+                    }
+                    Text(spec.description, color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        MiniTag("РУССКИЙ"); MiniTag("ОФЛАЙН"); if (installed) MiniTag("СКАЧАНА", Lime)
+                    }
+                    if (downloading) {
+                        LinearProgressIndicator(progress = { download.done.toFloat() / download.total.coerceAtLeast(1) }, modifier = Modifier.fillMaxWidth(), color = Lime, trackColor = Raised)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("${download.done / 1_000_000} / ${download.total / 1_000_000} МБ", fontSize = 12.sp, color = Muted, modifier = Modifier.weight(1f))
+                            TextButton(onClick = vm::cancelDownload) { Text("Отмена") }
+                        }
+                    } else if (installed) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { vm.selectModel(spec.id) }, enabled = !selected, modifier = Modifier.weight(1f)) { Text(if (selected) "Выбрана" else "Использовать") }
+                            IconButton(onClick = { vm.deleteModel(spec.id) }, enabled = !download.active) { Icon(Icons.Rounded.DeleteOutline, "Удалить модель", tint = Muted) }
+                        }
+                    } else {
+                        Button(onClick = { vm.downloadModel(spec.id) }, enabled = !download.active, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                            Icon(Icons.Rounded.Download, null, modifier = Modifier.size(19.dp)); Spacer(Modifier.width(7.dp)); Text("Скачать · ${String.format(Locale.ROOT, "%.1f", spec.bytes / 1_000_000.0)} МБ")
+                        }
+                        TextButton(onClick = { onImport(spec.id) }, enabled = !download.active, modifier = Modifier.fillMaxWidth()) { Text("У меня уже есть файл модели", fontSize = 12.sp) }
+                    }
+                }
+            }
+        }
+        item { Text("При первой загрузке оставь приложение открытым. Файл проверяется по размеру и SHA-256. После загрузки интернет для распознавания не нужен.", fontSize = 12.sp, color = Muted, lineHeight = 18.sp) }
+        item {
+            SurfaceCard {
+                Row(Modifier.fillMaxWidth().clickable { advanced = !advanced }, verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Dns, null, tint = Muted)
+                    Text("Свой сервер распознавания", Modifier.weight(1f).padding(start = 12.dp), fontWeight = FontWeight.SemiBold)
+                    Icon(if (advanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null, tint = Muted)
+                }
+                AnimatedVisibility(advanced) {
+                    Column(Modifier.padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Text("Дополнительный режим: OpenAI-совместимый STT API. При ошибке сервера используется скачанная локальная модель. Аудио отправляется только на указанный сервер.", color = Muted, fontSize = 12.sp, lineHeight = 18.sp)
+                        ToggleRow("Распознавать через API", "Выключено — звук обрабатывается на телефоне", mode == RecognitionMode.API) { mode = if (it) RecognitionMode.API else RecognitionMode.OFFLINE }
+                        if (mode == RecognitionMode.API) {
+                            Input("Адрес STT API", sttUrl, { sttUrl = it }, "http://192.168.1.10:8000/v1", keyboard = KeyboardType.Uri)
+                            Input("API-ключ распознавания", sttKey, { sttKey = it }, "Необязательно для локального сервера", secret = true)
+                            Input("Модель распознавания", sttModel, { sttModel = it }, "whisper-1")
+                        }
+                        OutlinedButton(onClick = { vm.save(settings.copy(recognitionMode = mode, sttBaseUrl = sttUrl, sttApiKey = sttKey, sttModel = sttModel)) }, modifier = Modifier.fillMaxWidth()) { Text("Сохранить режим") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ApiScreen(settings: AppSettings, operation: String?, vm: HelperViewModel) {
+    var enabled by rememberSaveable(settings.chatEnabled) { mutableStateOf(settings.chatEnabled) }
+    var url by rememberSaveable(settings.apiBaseUrl) { mutableStateOf(settings.apiBaseUrl) }
+    var key by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
+    var model by rememberSaveable(settings.chatModel) { mutableStateOf(settings.chatModel) }
+    fun value() = settings.copy(chatEnabled = enabled, apiBaseUrl = url, apiKey = key, chatModel = model)
+    LazyColumn(contentPadding = PaddingValues(22.dp, 14.dp, 22.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        item {
+            Eyebrow("ПОДКЛЮЧИ СВОЮ МОДЕЛЬ")
+            Text("Текст — в API.\nОтвет — на стик.", style = MaterialTheme.typography.headlineLarge, modifier = Modifier.padding(top = 9.dp))
+            Text("OmniRoute и другие OpenAI-совместимые серверы. Введи точное имя модели из своего сервера.", color = Muted, fontSize = 14.sp, lineHeight = 21.sp, modifier = Modifier.padding(top = 13.dp))
+        }
+        item {
+            SurfaceCard {
+                ToggleRow("Отвечать через ИИ", "Выключено — на стике только распознанный текст", enabled) { enabled = it }
+            }
+        }
+        item {
+            SurfaceCard {
+                Column(verticalArrangement = Arrangement.spacedBy(17.dp)) {
+                    Input("Адрес API", url, { url = it }, "https://your-server.example/v1", keyboard = KeyboardType.Uri)
+                    Input("API-ключ", key, { key = it }, "Можно оставить пустым, если сервер разрешает", secret = true)
+                    Input("Модель", model, { model = it }, "Точный ID модели в OmniRoute")
+                    if (url.trim().startsWith("http://", ignoreCase = true)) Text("HTTP передаёт текст и ключ без шифрования. Для сервера в интернете используй HTTPS.", color = Warm, fontSize = 12.sp, lineHeight = 18.sp)
+                    Button(onClick = { vm.save(value()) }, enabled = operation == null, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(15.dp)) {
+                        Icon(Icons.Rounded.Check, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(7.dp)); Text("Сохранить настройки")
+                    }
+                    OutlinedButton(onClick = { vm.testApi(value()) }, enabled = operation == null && url.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Rounded.NetworkCheck, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(7.dp)); Text("Проверить API")
+                    }
+                }
+            }
+        }
+        item { NoticeCard("Поддерживаются HTTP и HTTPS. Ключ хранится на телефоне и не передаётся стику. В локальном режиме распознавания в API отправляется только текст.", Icons.Rounded.Lock, Lime) }
+        item {
+            SurfaceCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Eyebrow("КАК ПРОХОДИТ ЗАПРОС")
+                    Text("01   Стик записывает твой голос", fontSize = 13.sp)
+                    Text("02   Телефон распознаёт русский", fontSize = 13.sp)
+                    Text("03   Твоя модель формирует ответ", fontSize = 13.sp)
+                    Text("04   Ответ появляется на экране стика", fontSize = 13.sp, color = Lime)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoryScreen(history: List<VoiceJob>, clear: () -> Unit) {
+    var confirm by remember { mutableStateOf(false) }
+    LazyColumn(contentPadding = PaddingValues(22.dp, 14.dp, 22.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        item {
+            Eyebrow("ЗАПИСИ ЭТОГО СЕАНСА")
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 9.dp)) {
+                Text("История голоса.", style = MaterialTheme.typography.headlineLarge, modifier = Modifier.weight(1f))
+                if (history.isNotEmpty()) IconButton(onClick = { confirm = true }) { Icon(Icons.Rounded.DeleteOutline, "Очистить историю", tint = Muted) }
+            }
+            Text("Тексты доступны, пока приложение работает. Аудиозаписи не сохраняются.", color = Muted, fontSize = 13.sp, lineHeight = 20.sp, modifier = Modifier.padding(top = 12.dp))
+        }
+        if (history.isEmpty()) item {
+            Column(Modifier.fillMaxWidth().padding(vertical = 52.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(Icons.Rounded.GraphicEq, null, tint = Lime.copy(alpha = 0.6f), modifier = Modifier.size(56.dp))
+                Text("Здесь пока тихо", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 20.dp))
+                Text("Сделай первую запись на стике", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 7.dp))
+            }
+        }
+        items(history, key = { it.id }) { JobCard(it) }
+    }
+    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Очистить историю?") },
+        text = { Text("Тексты завершённых записей этого сеанса будут удалены с телефона.") },
+        confirmButton = { TextButton(onClick = { clear(); confirm = false }) { Text("Очистить") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } })
+}
+
+@Composable
+private fun JobCard(job: VoiceJob, compact: Boolean = false) {
+    val clipboard = LocalClipboardManager.current
+    SurfaceCard {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(SimpleDateFormat("HH:mm", Locale.ROOT).format(Date(job.createdAt)), color = Muted, fontSize = 12.sp)
+                Spacer(Modifier.width(10.dp))
+                MiniTag(job.status.label.uppercase(Locale.getDefault()), if (job.status == JobStatus.ERROR) Danger else Lime)
+                Spacer(Modifier.weight(1f))
+                if (job.transcript.isNotBlank() || job.answer.isNotBlank()) IconButton(
+                    onClick = { clipboard.setText(AnnotatedString(listOf(job.transcript, job.answer).filter { it.isNotBlank() }.joinToString("\n\n"))) }, modifier = Modifier.size(32.dp)
+                ) { Icon(Icons.Rounded.ContentCopy, "Скопировать", tint = Muted, modifier = Modifier.size(17.dp)) }
+            }
+            if (job.transcript.isNotBlank()) {
+                Eyebrow("ТЫ СКАЗАЛ")
+                SelectionContainer { Text(job.transcript, fontSize = 14.sp, lineHeight = 21.sp, maxLines = if (compact) 3 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis) }
+            }
+            if (job.answer.isNotBlank()) {
+                HorizontalDivider(color = Outline)
+                Eyebrow("ОТВЕТ")
+                SelectionContainer { Text(job.answer, color = Lime, fontSize = 14.sp, lineHeight = 22.sp, maxLines = if (compact) 5 else Int.MAX_VALUE, overflow = TextOverflow.Ellipsis) }
+            }
+            if (job.error.isNotBlank()) Text(job.error, color = Danger, fontSize = 13.sp, lineHeight = 20.sp)
+            if (job.recognitionSource.isNotBlank()) Text(job.recognitionSource, color = Muted, fontSize = 11.sp)
+            if (job.warning.isNotBlank()) Text(job.warning, color = Warm, fontSize = 12.sp, lineHeight = 18.sp)
+            if (!job.status.finished) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Lime, trackColor = Raised)
+        }
+    }
+}
+
+@Composable
+private fun Input(label: String, value: String, change: (String) -> Unit, placeholder: String = "", secret: Boolean = false, keyboard: KeyboardType = KeyboardType.Text) {
+    var visible by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value, onValueChange = change, label = { Text(label, fontSize = 12.sp) }, placeholder = { Text(placeholder, fontSize = 12.sp) },
+        modifier = Modifier.fillMaxWidth(), singleLine = true, shape = RoundedCornerShape(14.dp),
+        keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else keyboard, autoCorrectEnabled = false),
+        visualTransformation = if (secret && !visible) PasswordVisualTransformation() else VisualTransformation.None,
+        trailingIcon = if (secret) ({ IconButton(onClick = { visible = !visible }) {
+            Icon(if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, if (visible) "Скрыть" else "Показать", modifier = Modifier.size(19.dp), tint = Muted)
+        } }) else null,
+        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Lime, unfocusedBorderColor = Outline, focusedLabelColor = Lime, unfocusedLabelColor = Muted),
+    )
+}
+
+@Composable
+private fun SurfaceCard(content: @Composable ColumnScope.() -> Unit) {
+    Surface(shape = RoundedCornerShape(24.dp), color = Panel, border = BorderStroke(1.dp, Outline), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(19.dp), content = content)
+    }
+}
+
+@Composable
+private fun ToggleRow(title: String, subtitle: String, checked: Boolean, change: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Text(subtitle, color = Muted, fontSize = 12.sp, lineHeight = 17.sp, modifier = Modifier.padding(top = 5.dp))
+        }
+        Switch(checked = checked, onCheckedChange = change, colors = SwitchDefaults.colors(checkedThumbColor = Ink, checkedTrackColor = Lime))
+    }
+}
+
+@Composable
+private fun SetupStep(number: String, title: String, text: String) {
+    Row {
+        Text(number, color = Lime, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 2.dp, end = 13.dp))
+        Column {
+            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Text(text, color = Muted, fontSize = 12.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 5.dp))
+        }
+    }
+}
+
+@Composable
+private fun MetricCard(label: String, value: String, icon: ImageVector, modifier: Modifier, click: (() -> Unit)? = null) {
+    Column(modifier.clip(RoundedCornerShape(22.dp)).background(Panel).then(if (click != null) Modifier.clickable(onClick = click) else Modifier).padding(17.dp)) {
+        Icon(icon, null, tint = Lime, modifier = Modifier.size(21.dp))
+        Text(label, color = Muted, fontSize = 9.sp, letterSpacing = 0.6.sp, modifier = Modifier.padding(top = 14.dp))
+        Text(value, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
+    }
+}
+
+@Composable
+private fun NoticeCard(text: String, icon: ImageVector, color: Color) {
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(color.copy(alpha = 0.065f)).padding(17.dp)) {
+        Icon(icon, null, tint = color, modifier = Modifier.size(20.dp))
+        Text(text, color = Muted, fontSize = 12.sp, lineHeight = 18.sp, modifier = Modifier.padding(start = 12.dp))
+    }
+}
+
+@Composable
+private fun Eyebrow(text: String) { Text(text, fontSize = 10.sp, color = Muted, fontWeight = FontWeight.Medium, letterSpacing = 1.2.sp) }
+
+@Composable
+private fun MiniTag(text: String, color: Color = Muted) {
+    Text(text, color = color, fontSize = 9.sp, letterSpacing = 0.4.sp, fontWeight = FontWeight.Medium,
+        modifier = Modifier.clip(RoundedCornerShape(7.dp)).background(color.copy(alpha = 0.09f)).padding(horizontal = 8.dp, vertical = 5.dp))
+}
+
+@Composable
+private fun StatusPill(text: String, connected: Boolean) {
+    Row(Modifier.clip(CircleShape).background(Color.Black.copy(alpha = 0.16f)).padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(5.dp).clip(CircleShape).background(if (connected) Lime else Muted))
+        Text(text, color = if (connected) Lime else Muted, fontSize = 9.sp, letterSpacing = 0.8.sp, modifier = Modifier.padding(start = 6.dp))
+    }
+}
+
+@Composable
+private fun Waveform(active: Boolean, modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "processing")
+    val phase by transition.animateFloat(0f, (2 * PI).toFloat(), infiniteRepeatable(tween(1900, easing = LinearEasing), RepeatMode.Restart), label = "wave")
+    Canvas(modifier) {
+        val count = 39
+        val gap = size.width / (count + 1)
+        for (i in 0 until count) {
+            val envelope = sin(PI * (i + 1) / (count + 1)).toFloat()
+            val motion = if (active) abs(sin(phase + i * 0.76f)) else abs(sin(i * 0.84f))
+            val height = 5.dp.toPx() + envelope * (0.25f + motion * 0.75f) * size.height * if (active) 0.86f else 0.52f
+            val x = gap * (i + 1)
+            drawLine(Lime.copy(alpha = 0.3f + envelope * 0.7f), Offset(x, (size.height - height) / 2), Offset(x, (size.height + height) / 2), strokeWidth = 3.dp.toPx(), cap = StrokeCap.Round)
+        }
+    }
+}
+
+private fun openSettings(context: android.content.Context, action: String, vm: HelperViewModel) {
+    try { context.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    catch (_: ActivityNotFoundException) {
+        try { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        catch (_: Exception) { vm.announce("Открой настройки Wi-Fi и точки доступа вручную") }
+    }
+}

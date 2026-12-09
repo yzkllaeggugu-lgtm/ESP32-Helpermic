@@ -1,0 +1,1 @@
+-keep class io.helpermic.companion.asr.** { *; }

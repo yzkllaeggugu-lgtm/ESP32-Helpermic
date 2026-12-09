@@ -1,0 +1,110 @@
+package io.helpermic.companion
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import io.helpermic.companion.asr.ModelRepository
+import io.helpermic.companion.core.CompanionManager
+import io.helpermic.companion.data.AppSettings
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+data class DownloadState(val id: String = "", val done: Long = 0, val total: Long = 1, val active: Boolean = false)
+
+class HelperViewModel(application: Application) : AndroidViewModel(application) {
+    val manager = CompanionManager.get(application)
+    val settings = manager.settings
+    val bridge = manager.bridge
+    val models = ModelRepository(application)
+    private val _operation = MutableStateFlow<String?>(null)
+    val operation = _operation.asStateFlow()
+    private val _notice = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val notice = _notice.asSharedFlow()
+    private val _download = MutableStateFlow(DownloadState())
+    val download = _download.asStateFlow()
+    private val _modelRevision = MutableStateFlow(0)
+    val modelRevision = _modelRevision.asStateFlow()
+    private val _stick = MutableStateFlow<String?>(null)
+    val stick = _stick.asStateFlow()
+    private var downloadJob: Job? = null
+
+    fun announce(message: String) { _notice.tryEmit(message) }
+    fun start() = operation("Включаем связь…") { manager.start() }
+    fun stop() { manager.stop() }
+    fun inspect() = operation("Ищем HelperMic…") {
+        val device = manager.inspectStick()
+        _stick.value = "${device.device} · ${device.version}"
+        announce("Стик найден. Теперь передай ему данные точки доступа")
+    }
+    fun provision(ssid: String, password: String) = operation("Передаём настройки стику…") {
+        val device = manager.provisionStick(ssid, password)
+        _stick.value = "${device.device} · ${device.version}"
+        announce("Сохранено. Включи точку доступа телефона и связь с HelperMic")
+    }
+    fun save(value: AppSettings) = operation("Сохраняем…") {
+        manager.saveSettings(value)
+        announce("Настройки сохранены")
+    }
+    fun testApi(value: AppSettings) = operation("Проверяем API…") {
+        manager.saveSettings(value)
+        announce(manager.testApi())
+    }
+    fun selectModel(id: String) = operation("Выбираем модель…") {
+        check(models.isInstalled(id)) { "Сначала скачай модель" }
+        manager.saveSettings(settings.value.copy(offlineModelId = id))
+        announce("Выбрана ${ModelRepository.spec(id).title}")
+    }
+    fun downloadModel(id: String) = modelOperation(id) {
+        models.download(id) { done, total -> _download.value = DownloadState(id, done, total, true) }
+    }
+    fun importModel(id: String, uri: Uri) = modelOperation(id) {
+        val input = getApplication<Application>().contentResolver.openInputStream(uri)
+            ?: error("Не удалось открыть выбранный файл")
+        models.importModel(id, input) { done, total -> _download.value = DownloadState(id, done, total, true) }
+    }
+    fun cancelDownload() { downloadJob?.cancel() }
+    fun deleteModel(id: String) = operation("Удаляем модель…") {
+        check(bridge.value.activeJob?.status?.finished != false) { "Дождись завершения распознавания" }
+        models.delete(id)
+        _modelRevision.value++
+        announce("Модель удалена")
+    }
+    fun clearHistory() { manager.clearHistory() }
+
+    private fun modelOperation(id: String, action: suspend () -> Unit) {
+        if (downloadJob?.isActive == true) return
+        downloadJob = viewModelScope.launch {
+            _download.value = DownloadState(id, 0, ModelRepository.spec(id).bytes, true)
+            try {
+                action()
+                _modelRevision.value++
+                manager.saveSettings(settings.value.copy(offlineModelId = id))
+                announce("${ModelRepository.spec(id).title} готова к работе")
+            } catch (cancelled: CancellationException) {
+                announce("Загрузка остановлена")
+                throw cancelled
+            } catch (error: Exception) {
+                announce(error.message ?: "Не удалось загрузить модель")
+            } finally {
+                _download.value = _download.value.copy(active = false)
+            }
+        }
+    }
+
+    private fun operation(label: String, action: suspend () -> Unit) {
+        if (_operation.value != null) return
+        viewModelScope.launch {
+            _operation.value = label
+            try { action() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { announce(error.message ?: "Не удалось выполнить действие") }
+            finally { _operation.value = null }
+        }
+    }
+}
