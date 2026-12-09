@@ -6,6 +6,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -53,9 +55,32 @@ class OfflineRecognizer(context: Context) : AutoCloseable {
                         loadedModel = modelFile.absolutePath
                     }
                     if (cancelled.get()) throw CancellationException("Распознавание отменено")
-                    val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
-                    onStage("Native inference started threads=${threads}")
-                    val result = NativeWhisper.transcribe(nativeHandle, samples, threads, cancelled).trim()
+                    val threads = 2 // Mobile latency/heat often beats 4 contending threads.
+                    val nativeStage = AtomicInteger(0)
+                    val running = AtomicBoolean(true)
+                    val monitor = Thread({
+                        var previous = -1
+                        val started = SystemClock.elapsedRealtime()
+                        while (running.get() && !cancelled.get()) {
+                            try { Thread.sleep(4000) } catch (_: InterruptedException) { break }
+                            if (!running.get()) break
+                            val state = nativeStage.get()
+                            if (state != previous) {
+                                previous = state
+                                onStage("Native progress stage=$state elapsed=${SystemClock.elapsedRealtime() - started}ms")
+                            } else {
+                                onStage("Native still working stage=$state elapsed=${SystemClock.elapsedRealtime() - started}ms")
+                            }
+                        }
+                    }, "helpermic-asr-monitor").apply { isDaemon = true }
+                    monitor.start()
+                    onStage("Native inference started threads=$threads")
+                    val result = try {
+                        NativeWhisper.transcribe(nativeHandle, samples, threads, cancelled, nativeStage).trim()
+                    } finally {
+                        running.set(false)
+                        monitor.interrupt()
+                    }
                     onStage("Native inference completed characters=${result.length}")
                     if (cancelled.get()) throw CancellationException("Распознавание отменено")
                     check(result.isNotBlank()) { "Речь не распознана. Попробуй говорить ближе к микрофону" }
@@ -109,6 +134,6 @@ class OfflineRecognizer(context: Context) : AutoCloseable {
 internal object NativeWhisper {
     init { System.loadLibrary("helpermic_asr") }
     external fun create(path: String): Long
-    external fun transcribe(handle: Long, samples: FloatArray, threads: Int, cancelled: AtomicBoolean): String
+    external fun transcribe(handle: Long, samples: FloatArray, threads: Int, cancelled: AtomicBoolean, stage: AtomicInteger): String
     external fun destroy(handle: Long)
 }

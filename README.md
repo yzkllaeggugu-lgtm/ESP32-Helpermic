@@ -1,5 +1,10 @@
 # HelperMic 0.4.2
 
+## Android 0.5.2: native Whisper decode diagnosis and bounds
+
+The previous ASR diagnostics proved a 1.40-second WAV arrived over Bluetooth, the Base model loaded in ~0.45 seconds and then the native whisper_full() call never returned in the observation window. This release adds native stage information, four-second liveness messages, a cooperative native deadline (~45 to 130 seconds depending on audio length), less thread contention (2 threads), bounded token generation for short commands and disables expensive temperature retries. The Android screen no longer relies solely on the 270-second coroutine timeout. The native abort callback must be reached for the deadline to interrupt an inference, so a GGML hard deadlock could still hang. Keep the 0.5.2 ESP32 firmware: only the Android APK needs an update. WAV files and diagnostic logs continue to be saved in the History tab.
+
+
 ## Android 0.5.1: WAV recordings and ASR diagnostic log
 
 The **History** tab now saves validated incoming PCM16 mono 16 kHz WAV files in app-private storage (up to 30 most recent files). Playback, individual export to the Downloads/document picker and deletion are supported. All local files are removed by uninstalling the app; the model selection/API settings are otherwise preserved when upgrading with the matching Android signing certificate. WAV recording retention is enabled by design in this diagnostic build. Recordings are not uploaded anywhere except an optional configured STT service when API mode is enabled. Users should avoid recording others without consent.

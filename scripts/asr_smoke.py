@@ -24,10 +24,11 @@ package io.helpermic.companion.asr;
 import java.nio.*;
 import java.nio.file.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 public final class NativeWhisper {
   static { System.loadLibrary("helpermic_asr"); }
   public native long create(String path);
-  public native String transcribe(long handle, float[] samples, int threads, AtomicBoolean cancelled);
+  public native String transcribe(long handle, float[] samples, int threads, AtomicBoolean cancelled, AtomicInteger stage);
   public native void destroy(long handle);
   static float[] decode(String filename) throws Exception {
     byte[] b = Files.readAllBytes(Path.of(filename));
@@ -48,20 +49,20 @@ public final class NativeWhisper {
     long h=n.create(args[0]);
     if(h==0) throw new AssertionError("model initialization failed");
     try {
-      try { n.transcribe(h,new float[10],4,new AtomicBoolean()); throw new AssertionError("bad duration accepted"); }
+      try { n.transcribe(h,new float[10],4,new AtomicBoolean(), new AtomicInteger()); throw new AssertionError("bad duration accepted"); }
       catch(IllegalStateException expected) { System.out.println("PASS invalid duration"); }
       float[] s=decode(args[1]);
       AtomicBoolean flag=new AtomicBoolean(true);
-      if(!n.transcribe(h,s,4,flag).isEmpty())throw new AssertionError("cancel flag ignored");
+      if(!n.transcribe(h,s,4,flag,new AtomicInteger()).isEmpty())throw new AssertionError("cancel flag ignored");
       System.out.println("PASS pre-cancellation");
       flag.set(false);
       Thread canceller=new Thread(()->{try { Thread.sleep(100); } catch(InterruptedException ignored){} flag.set(true);});
       canceller.start();
-      String cancelled=n.transcribe(h,s,4,flag);
+      String cancelled=n.transcribe(h,s,4,flag,new AtomicInteger());
       canceller.join();
       if(!cancelled.isEmpty())throw new AssertionError("mid-inference cancellation ignored");
       System.out.println("PASS mid-inference cancellation");
-      String result=n.transcribe(h,s,4,new AtomicBoolean());
+      String result=n.transcribe(h,s,4,new AtomicBoolean(),new AtomicInteger());
       if(result.isBlank())throw new AssertionError("empty transcript after cancelled requests");
       if(!result.matches("(?s).*[А-Яа-яЁё].*")) throw new AssertionError("no Cyrillic transcript");
       System.out.println("PASS Russian Unicode transcript: "+result.trim());

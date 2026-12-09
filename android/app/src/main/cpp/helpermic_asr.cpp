@@ -1,6 +1,8 @@
 #include <jni.h>
 #include <whisper.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -16,13 +18,55 @@ void fail(JNIEnv *env, const char *message) {
 void discard_log(ggml_log_level, const char *, void *) {}
 
 struct Cancellation {
-    JavaVM *vm;
-    jobject flag; // global reference, safe if ggml invokes the callback from a worker thread
-    jmethodID get;
+    JavaVM *vm = nullptr;
+    jobject flag = nullptr;    // global reference for the cancellation flag
+    jmethodID get = nullptr;
+    jobject stage = nullptr;   // global AtomicInteger: coarse-grained native stage, no transcript
+    jmethodID stage_set = nullptr;
+    std::chrono::steady_clock::time_point deadline;
+    std::atomic<bool> timed_out{false};
 };
+
+void set_stage(void *opaque, int stage) {
+    auto *state = static_cast<Cancellation *>(opaque);
+    if (!state || !state->stage || !state->stage_set) return;
+    JNIEnv *env = nullptr;
+    const auto status = state->vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    bool attached = false;
+    if (status == JNI_EDETACHED) {
+#ifdef __ANDROID__
+        if (state->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+#else
+        if (state->vm->AttachCurrentThread(reinterpret_cast<void **>(&env), nullptr) != JNI_OK) return;
+#endif
+        attached = true;
+    } else if (status != JNI_OK) return;
+    env->CallVoidMethod(state->stage, state->stage_set, static_cast<jint>(stage));
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) state->vm->DetachCurrentThread();
+}
+
+bool should_abort(void *opaque);
+
+bool encoder_begins(struct whisper_context *, struct whisper_state *, void *opaque) {
+    set_stage(opaque, 20);
+    return !should_abort(opaque);
+}
+
+void new_segment(struct whisper_context *, struct whisper_state *, int, void *opaque) {
+    set_stage(opaque, 30);
+}
+
+void on_progress(struct whisper_context *, struct whisper_state *, int progress, void *opaque) {
+    set_stage(opaque, 100 + std::clamp(progress, 0, 100));
+}
 
 bool should_abort(void *opaque) {
     auto *state = static_cast<Cancellation *>(opaque);
+    if (std::chrono::steady_clock::now() >= state->deadline) {
+        state->timed_out.store(true, std::memory_order_relaxed);
+        return true;
+    }
     JNIEnv *env = nullptr;
     const auto status = state->vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
     bool attached = false;
@@ -64,9 +108,9 @@ Java_io_helpermic_companion_asr_NativeWhisper_create(JNIEnv *env, jobject, jstri
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_io_helpermic_companion_asr_NativeWhisper_transcribe(
-        JNIEnv *env, jobject, jlong handle, jfloatArray input, jint threads, jobject cancelled) {
+        JNIEnv *env, jobject, jlong handle, jfloatArray input, jint threads, jobject cancelled, jobject stage) {
     auto *context = reinterpret_cast<whisper_context *>(handle);
-    if (!context || !input || !cancelled) {
+    if (!context || !input || !cancelled || !stage) {
         fail(env, "Движок распознавания не готов");
         return nullptr;
     }
@@ -78,13 +122,23 @@ Java_io_helpermic_companion_asr_NativeWhisper_transcribe(
     Cancellation cancellation{};
     env->GetJavaVM(&cancellation.vm);
     cancellation.flag = env->NewGlobalRef(cancelled);
+    cancellation.stage = env->NewGlobalRef(stage);
     jclass flag_class = env->GetObjectClass(cancelled);
     cancellation.get = env->GetMethodID(flag_class, "get", "()Z");
     env->DeleteLocalRef(flag_class);
-    if (!cancellation.flag || !cancellation.get || env->ExceptionCheck()) {
+    jclass stage_class = env->GetObjectClass(stage);
+    cancellation.stage_set = env->GetMethodID(stage_class, "set", "(I)V");
+    env->DeleteLocalRef(stage_class);
+    if (!cancellation.flag || !cancellation.stage || !cancellation.get || !cancellation.stage_set || env->ExceptionCheck()) {
         if (cancellation.flag) env->DeleteGlobalRef(cancellation.flag);
+        if (cancellation.stage) env->DeleteGlobalRef(cancellation.stage);
         return nullptr;
     }
+    // A native deadline is enforced from GGML's abort callback, independently
+    // of the coroutine timeout, so slow/looping decoding does not run forever.
+    const int duration_s = (length + WHISPER_SAMPLE_RATE - 1) / WHISPER_SAMPLE_RATE;
+    const int deadline_s = std::clamp(35 + 3 * duration_s, 45, 130);
+    cancellation.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(deadline_s);
     jstring result = nullptr;
     try {
         std::vector<float> samples(static_cast<size_t>(length));
@@ -103,11 +157,29 @@ Java_io_helpermic_companion_asr_NativeWhisper_transcribe(
             params.print_special = false;
             params.suppress_nst = true;
             params.greedy.best_of = 1;
+            params.single_segment = length <= WHISPER_SAMPLE_RATE * 12;
+            // whisper.cpp's defaults allow unlimited tokens and multiple temperature
+            // fallback decodes. Both can take extremely long on short/noisy audio.
+            // Limit a 1.4 s command to 32 tokens; preserve up to 166 tokens at 30 s.
+            params.max_tokens = std::clamp(16 + 5 * duration_s, 32, 220);
+            params.temperature_inc = 0.0f; // no repeated decoding at higher temperatures
+            params.suppress_blank = true;
+            params.encoder_begin_callback = encoder_begins;
+            params.encoder_begin_callback_user_data = &cancellation;
+            params.new_segment_callback = new_segment;
+            params.new_segment_callback_user_data = &cancellation;
+            params.progress_callback = on_progress;
+            params.progress_callback_user_data = &cancellation;
             params.abort_callback = should_abort;
             params.abort_callback_user_data = &cancellation;
+            set_stage(&cancellation, 10);
             const int status = whisper_full(context, params, samples.data(), length);
-            if (should_abort(&cancellation)) {
-                result = env->NewStringUTF("");
+            if (cancellation.timed_out.load(std::memory_order_relaxed)) {
+                fail(env, "Whisper не закончил распознавание за отведённое время. Попробуй модель Tiny или короткую запись.");
+            } else if (should_abort(&cancellation)) {
+                if (cancellation.timed_out.load(std::memory_order_relaxed))
+                    fail(env, "Превышено время распознавания Whisper. Попробуй модель Tiny.");
+                else result = env->NewStringUTF("");
             } else if (status != 0) {
                 fail(env, "Ошибка распознавания речи");
             } else {
@@ -139,6 +211,7 @@ Java_io_helpermic_companion_asr_NativeWhisper_transcribe(
         fail(env, "Ошибка движка распознавания");
     }
     env->DeleteGlobalRef(cancellation.flag);
+    env->DeleteGlobalRef(cancellation.stage);
     return result;
 }
 
