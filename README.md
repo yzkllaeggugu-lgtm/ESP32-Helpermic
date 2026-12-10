@@ -1,6 +1,8 @@
 # HelperMic 0.5.5
 
-## Notes on phone and stick: Android 0.5.7 + firmware 0.5.5
+## Notes on phone and stick: Android 0.5.8 + firmware 0.5.5
+
+Android 0.5.8 restores the missing Notes navigation tab, connects the editor to the existing private note store, and fixes the invalid History shortcut index. Firmware 0.5.5 is unchanged.
 
 Create, name, edit, and delete notes in the Android Notes tab. Each note has a title up to 64 characters / 100 UTF-8 bytes and body up to 8,000 UTF-8 bytes (80 notes maximum). Notes are kept only in the Android app's private storage, atomically saved, with no cloud sync and no replication to the stick. Uninstalling the app deletes them; back up your notes before uninstalling. Notes support the existing Markdown, inline code, code blocks, and LaTeX renderer on the phone. The stick uses its existing compact Markdown / math presentation.
 

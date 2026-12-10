@@ -52,6 +52,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
 import io.helpermic.companion.icons.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -125,7 +126,8 @@ private fun HelperTheme(content: @Composable () -> Unit) {
 
 private enum class Tab(val title: String, val icon: ImageVector) {
     DEVICE("Стик", Icons.Rounded.Sensors), SPEECH("Речь", Icons.Rounded.GraphicEq),
-    API("API", Icons.Rounded.Tune), HISTORY("История", Icons.Rounded.History)
+    API("API", Icons.Rounded.Tune), HISTORY("История", Icons.Rounded.History),
+    NOTES("Заметки", Icons.Filled.Edit)
 }
 
 @Composable
@@ -138,7 +140,9 @@ private fun HelperApp(vm: HelperViewModel) {
     val stick by vm.stick.collectAsStateWithLifecycle()
     val audioFiles by vm.savedAudio.collectAsStateWithLifecycle()
     val diagnosticLines by vm.diagnosticEvents.collectAsStateWithLifecycle()
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val notes by vm.notes.collectAsStateWithLifecycle()
+    var tab by rememberSaveable { mutableIntStateOf(Tab.DEVICE.ordinal) }
+    val currentTab = Tab.entries.getOrElse(tab) { Tab.DEVICE }
     var showHelp by rememberSaveable { mutableStateOf(false) }
     var importId by rememberSaveable { mutableStateOf("base-q5_1") }
     val snackbar = remember { SnackbarHostState() }
@@ -197,9 +201,9 @@ private fun HelperApp(vm: HelperViewModel) {
         },
         bottomBar = {
             NavigationBar(containerColor = Ink, tonalElevation = 0.dp) {
-                Tab.entries.forEachIndexed { index, item ->
+                Tab.entries.forEach { item ->
                     NavigationBarItem(
-                        selected = tab == index, onClick = { tab = index },
+                        selected = currentTab == item, onClick = { tab = item.ordinal },
                         icon = { Icon(item.icon, null, modifier = Modifier.size(22.dp)) },
                         label = { Text(item.title, fontSize = 11.sp) },
                         colors = NavigationBarItemDefaults.colors(selectedIconColor = Lime, selectedTextColor = Lime,
@@ -212,9 +216,9 @@ private fun HelperApp(vm: HelperViewModel) {
         Box(Modifier.padding(padding).fillMaxSize().imePadding(), contentAlignment = Alignment.TopCenter) {
             Column(Modifier.widthIn(max = 680.dp).fillMaxSize()) {
                 if (operation != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Lime, trackColor = Raised)
-                when (Tab.entries[tab]) {
+                when (currentTab) {
                     Tab.DEVICE -> DeviceScreen(settings, bridge, operation, stick, vm,
-                        onStart = { startBridge() }, onSpeech = { tab = 1 }, onHistory = { tab = 4 }, onRefreshBluetooth = { refreshBluetooth() })
+                        onStart = { startBridge() }, onSpeech = { tab = Tab.SPEECH.ordinal }, onHistory = { tab = Tab.HISTORY.ordinal }, onRefreshBluetooth = { refreshBluetooth() })
                     Tab.SPEECH -> SpeechScreen(settings, download, revision, vm, onImport = { id ->
                         importId = id; importFile.launch(arrayOf("application/octet-stream", "*/*"))
                     })
@@ -226,6 +230,7 @@ private fun HelperApp(vm: HelperViewModel) {
                         }, onExportLogs = {
                             exportLogs.launch("helpermic-diagnostics.txt")
                         })
+                    Tab.NOTES -> NotesScreen(notes, operation, vm)
                 }
             }
         }
@@ -240,6 +245,7 @@ private fun HelperApp(vm: HelperViewModel) {
                 Text("Bluetooth передаёт запись со стика на телефон без точки доступа. Телефон распознаёт речь и отправляет текст в API через свою обычную сеть, включая VPN. WDTT менять не нужно.")
                 Text("Для первого сопряжения удерживай B 5 секунд. В настройках Bluetooth телефона выбери HelperMic и сравни код на обоих экранах: M5 — подтвердить, B — отклонить. Затем выбери стик в приложении и включи связь.")
                 Text("Wi-Fi остаётся дополнительным режимом. Короткое B на экране настройки стика переключает Bluetooth и Wi-Fi. Для работы без интернета скачай модель речи и отключи ответ ИИ.")
+                Text("Заметки можно создавать и редактировать во вкладке «Заметки». Два коротких нажатия M5 открывают их список на подключённом стике.")
                 Text("Яндекс-клавиатура не принимает запись стика через публичный API. Локальный Whisper работает с самой записью; микрофон телефона приложению не нужен.", color = Muted)
                 Text("HelperMic ${BuildConfig.VERSION_NAME} · Android 10+ · ARM64\nWhisper.cpp / GGML — MIT. Модели Whisper — MIT. Лицензии включены в APK.", fontSize = 12.sp, color = Muted)
             }
@@ -635,6 +641,165 @@ private fun ApiScreen(settings: AppSettings, operation: String?, vm: HelperViewM
         }
     }
 }
+
+
+@Composable
+private fun NotesScreen(notes: List<HelperNote>, operation: String?, vm: HelperViewModel) {
+    var editorOpen by rememberSaveable { mutableStateOf(false) }
+    var editingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var draftTitle by rememberSaveable { mutableStateOf("") }
+    var draftBody by rememberSaveable { mutableStateOf("") }
+    var viewingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletingId by rememberSaveable { mutableStateOf<String?>(null) }
+    val clipboard = LocalClipboardManager.current
+    val busy = operation != null
+
+    fun edit(note: HelperNote?) {
+        editingId = note?.id
+        draftTitle = note?.title.orEmpty()
+        draftBody = note?.body.orEmpty()
+        viewingId = null
+        editorOpen = true
+    }
+
+    LazyColumn(
+        contentPadding = PaddingValues(22.dp, 14.dp, 22.dp, 24.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Eyebrow("ЛИЧНОЕ ХРАНИЛИЩЕ")
+            Text("Заметки.", style = MaterialTheme.typography.headlineLarge,
+                modifier = Modifier.padding(top = 9.dp))
+            Text("Заметки хранятся на телефоне. Чтобы открыть их на стике, включи связь и дважды коротко нажми M5.",
+                color = Muted, fontSize = 13.sp, lineHeight = 20.sp,
+                modifier = Modifier.padding(top = 12.dp))
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("${notes.size} / ${NoteLimits.MAX_NOTES}", color = Muted,
+                    modifier = Modifier.weight(1f), fontSize = 13.sp)
+                Button(onClick = { edit(null) }, enabled = !busy && notes.size < NoteLimits.MAX_NOTES) {
+                    Text("Новая заметка")
+                }
+            }
+        }
+        if (notes.isEmpty()) item {
+            SurfaceCard {
+                Text("Пока нет заметок", fontWeight = FontWeight.SemiBold)
+                Text("Создай первую заметку, чтобы она появилась здесь и на подключённом стике.",
+                    color = Muted, fontSize = 13.sp, lineHeight = 20.sp, modifier = Modifier.padding(top = 8.dp))
+            }
+        }
+        items(notes, key = { it.id }) { note ->
+            SurfaceCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(note.title, modifier = Modifier.weight(1f), fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    IconButton(onClick = { edit(note) }, enabled = !busy) {
+                        Icon(Icons.Filled.Edit, "Изменить заметку", tint = Muted)
+                    }
+                    IconButton(onClick = { deletingId = note.id }, enabled = !busy) {
+                        Icon(Icons.Rounded.DeleteOutline, "Удалить заметку", tint = Danger)
+                    }
+                }
+                Text(SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date(note.updatedAt)),
+                    fontSize = 11.sp, color = Muted)
+                Text(note.body.ifBlank { "Пустая заметка" }, fontSize = 13.sp, lineHeight = 19.sp,
+                    color = Muted, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 9.dp))
+                TextButton(onClick = { viewingId = note.id }) { Text("Открыть") }
+            }
+        }
+    }
+
+    val viewed = notes.firstOrNull { it.id == viewingId }
+    if (viewed != null && !editorOpen) {
+        AlertDialog(
+            onDismissRequest = { viewingId = null },
+            title = { Text(viewed.title) },
+            text = {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                    if (viewed.body.isBlank()) Text("Пустая заметка", color = Muted)
+                    else FormattedAnswer(viewed.body, compact = false)
+                    TextButton(onClick = {
+                        clipboard.setText(AnnotatedString(viewed.body))
+                        vm.announce("Текст заметки скопирован")
+                    }) { Text("Копировать текст") }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { edit(viewed) }, enabled = !busy) { Text("Изменить") }
+            },
+            dismissButton = { TextButton(onClick = { viewingId = null }) { Text("Закрыть") } },
+        )
+    }
+
+    if (editorOpen) {
+        val cleanTitle = draftTitle.trim()
+        val titleBytes = cleanTitle.toByteArray(Charsets.UTF_8).size
+        val bodyBytes = draftBody.toByteArray(Charsets.UTF_8).size
+        val titleTooLong = cleanTitle.length > NoteLimits.MAX_TITLE_CHARS || titleBytes > NoteLimits.MAX_TITLE_BYTES
+        val bodyTooLong = bodyBytes > NoteLimits.MAX_BODY_BYTES
+        val validation = runCatching { NoteLimits.check(cleanTitle, draftBody) }.exceptionOrNull()?.message
+        AlertDialog(
+            onDismissRequest = { if (!busy) editorOpen = false },
+            title = { Text(if (editingId == null) "Новая заметка" else "Изменить заметку") },
+            text = {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = draftTitle, onValueChange = { draftTitle = it },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("Название") }, enabled = !busy, isError = titleTooLong,
+                        supportingText = {
+                            Text("${cleanTitle.length}/${NoteLimits.MAX_TITLE_CHARS} симв. · $titleBytes/${NoteLimits.MAX_TITLE_BYTES} Б")
+                        },
+                    )
+                    OutlinedTextField(
+                        value = draftBody, onValueChange = { draftBody = it },
+                        modifier = Modifier.fillMaxWidth(), minLines = 5, maxLines = 10,
+                        label = { Text("Текст") }, enabled = !busy, isError = bodyTooLong,
+                        supportingText = { Text("$bodyBytes/${NoteLimits.MAX_BODY_BYTES} Б · Markdown / LaTeX") },
+                    )
+                    if (validation != null && (draftTitle.isNotEmpty() || bodyTooLong)) {
+                        Text(validation, fontSize = 12.sp, color = Danger)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy && validation == null && (editingId != null || notes.size < NoteLimits.MAX_NOTES),
+                    onClick = {
+                        vm.saveNote(editingId, cleanTitle, draftBody) {
+                            editorOpen = false
+                            editingId = null
+                            draftTitle = ""
+                            draftBody = ""
+                        }
+                    },
+                ) { Text("Сохранить") }
+            },
+            dismissButton = { TextButton(onClick = { editorOpen = false }, enabled = !busy) { Text("Отмена") } },
+        )
+    }
+
+    val deleting = notes.firstOrNull { it.id == deletingId }
+    if (deleting != null) {
+        AlertDialog(
+            onDismissRequest = { deletingId = null },
+            title = { Text("Удалить заметку?") },
+            text = { Text("«${deleting.title}» будет удалена с телефона без возможности восстановления.") },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    vm.deleteNote(deleting.id)
+                    deletingId = null
+                }) { Text("Удалить", color = Danger) }
+            },
+            dismissButton = { TextButton(onClick = { deletingId = null }) { Text("Отмена") } },
+        )
+    }
+}
+
 
 @Composable
 private fun HistoryScreen(
