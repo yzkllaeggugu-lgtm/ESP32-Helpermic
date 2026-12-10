@@ -500,6 +500,7 @@ private fun SetupContent(settings: AppSettings, operation: String?, stick: Strin
 @Composable
 private fun SpeechScreen(settings: AppSettings, download: DownloadState, revision: Int, vm: HelperViewModel, onImport: (String) -> Unit) {
     var mode by remember(settings.recognitionMode) { mutableStateOf(settings.recognitionMode) }
+    var liveSpeech by rememberSaveable(settings.liveSpeech) { mutableStateOf(settings.liveSpeech) }
     var sttUrl by remember(settings.sttBaseUrl) { mutableStateOf(settings.sttBaseUrl) }
     var sttKey by remember(settings.sttApiKey) { mutableStateOf(settings.sttApiKey) }
     var sttModel by remember(settings.sttModel) { mutableStateOf(settings.sttModel) }
@@ -532,6 +533,7 @@ private fun SpeechScreen(settings: AppSettings, download: DownloadState, revisio
                     }
                 }
                 if (mode == RecognitionMode.ANDROID) {
+                    ToggleRow("Live Speech", "Текст на стике во время записи (Android 13+)", liveSpeech) { liveSpeech = it }
                     Text("Некоторые системные движки игнорируют внешний PCM. При отказе появится ошибка — переключись на Whisper. Микрофон телефона не активируется.",
                         fontSize = 12.sp, color = Warm, lineHeight = 17.sp)
                 }
@@ -541,7 +543,7 @@ private fun SpeechScreen(settings: AppSettings, download: DownloadState, revisio
                     Input("Модель STT", sttModel, { sttModel = it }, "whisper-1")
                 }
                 Button(onClick = { vm.save(settings.copy(recognitionMode = mode, sttBaseUrl = sttUrl,
-                    sttApiKey = sttKey, sttModel = sttModel)) }, modifier = Modifier.fillMaxWidth()) {
+                    sttApiKey = sttKey, sttModel = sttModel, liveSpeech = liveSpeech)) }, modifier = Modifier.fillMaxWidth()) {
                     Text(if (settings.recognitionMode == mode) "Сохранить настройки" else "Выбрать движок")
                 }
             }
@@ -599,10 +601,11 @@ private fun SpeechScreen(settings: AppSettings, download: DownloadState, revisio
 @Composable
 private fun ApiScreen(settings: AppSettings, operation: String?, vm: HelperViewModel) {
     var enabled by rememberSaveable(settings.chatEnabled) { mutableStateOf(settings.chatEnabled) }
+    var liveAi by rememberSaveable(settings.liveAi) { mutableStateOf(settings.liveAi) }
     var url by rememberSaveable(settings.apiBaseUrl) { mutableStateOf(settings.apiBaseUrl) }
     var key by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
     var model by rememberSaveable(settings.chatModel) { mutableStateOf(settings.chatModel) }
-    fun value() = settings.copy(chatEnabled = enabled, apiBaseUrl = url, apiKey = key, chatModel = model)
+    fun value() = settings.copy(chatEnabled = enabled, apiBaseUrl = url, apiKey = key, chatModel = model, liveAi = liveAi)
     LazyColumn(contentPadding = PaddingValues(22.dp, 14.dp, 22.dp, 24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
         item {
             Eyebrow("ПОДКЛЮЧИ СВОЮ МОДЕЛЬ")
@@ -612,6 +615,7 @@ private fun ApiScreen(settings: AppSettings, operation: String?, vm: HelperViewM
         item {
             SurfaceCard {
                 ToggleRow("Отвечать через ИИ", "Выключено — на стике только распознанный текст", enabled) { enabled = it }
+                ToggleRow("Live AI", "Показывать ответ по мере получения SSE", liveAi) { liveAi = it }
             }
         }
         item {

@@ -38,7 +38,7 @@ internal class OpenAiClient {
     }
 
     suspend fun chat(text: String, settings: AppSettings, history: List<ChatTurn> = emptyList(),
-        customPrompt: String = ""): String {
+        customPrompt: String = "", onPreview: (String) -> Unit = {}): String {
         val system = "Отвечай по-русски, ясно и кратко. Поддерживаются Markdown: заголовки, " +
             "жирный и курсив, списки, цитаты, ссылки, inline-код и блоки кода; " +
             "для математики используй LaTeX в \\(...\\) или \\[...\\]. " +
@@ -52,13 +52,15 @@ internal class OpenAiClient {
         messages.put(JSONObject().put("role", "user").put("content", text))
         val payload = JSONObject().apply {
             put("model", settings.chatModel.trim())
-            put("stream", false)
+            put("stream", settings.liveAi)
             put("max_tokens", 700)
             put("messages", messages)
         }
         val request = authorized(Request.Builder().url(ApiUrls.endpoint(settings.apiBaseUrl, "chat/completions")), settings.apiKey)
+            .header("Accept", if (settings.liveAi) "text/event-stream, application/json" else "application/json")
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
-        val json = parse(HttpTransport.execute(client, request))
+        val json = parse(if (settings.liveAi) HttpTransport.stream(client, request, onPreview)
+            else HttpTransport.execute(client, request))
         val content = json.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.opt("content")
         val answer = when (content) {
             is String -> content

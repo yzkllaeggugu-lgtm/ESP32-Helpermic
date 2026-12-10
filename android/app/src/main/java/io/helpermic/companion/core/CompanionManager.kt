@@ -30,6 +30,11 @@ import io.helpermic.companion.net.bluetooth.BluetoothRfcommLink
 import io.helpermic.companion.service.CompanionService
 import io.helpermic.companion.service.BackgroundConnectionPrefs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +80,7 @@ class CompanionManager private constructor(context: Context) {
     private val jobs = linkedMapOf<String, VoiceJob>()
     private val inbox = ArrayDeque<String>()
     private var activeWorker: Job? = null
+    private var liveSession: LiveSpeechSession? = null
     private var server: BridgeHttpServer? = null
     private var bluetooth: BluetoothRfcommLink? = null
     private var linkEpoch = 0L
@@ -183,7 +189,7 @@ class CompanionManager private constructor(context: Context) {
 
     // Serialize chat mutations with admission to the single inference worker.
     private fun <T> mutateChat(action: () -> T): T = synchronized(monitor) {
-        check(_bridge.value.activeJob?.status?.finished != false) { "Дождись завершения ответа" }
+        check(liveSession == null && _bridge.value.activeJob?.status?.finished != false) { "Дождись завершения записи и ответа" }
         action()
     }
     fun newChat(): SavedChat = mutateChat { chatStore.create() }
@@ -283,6 +289,8 @@ class CompanionManager private constructor(context: Context) {
                 ++linkEpoch
                 _bridge.update { it.copy(running = false, linkStatus = "Связь выключена", phase = "Связь выключена", lastDeviceSeenAt = 0) }
                 activeWorker?.cancel()
+                liveSession?.cancel()
+                liveSession = null
             }
             server?.close()
             server = null
@@ -303,6 +311,7 @@ class CompanionManager private constructor(context: Context) {
     }
 
     private fun handleRequest(request: BridgeHttpServer.Request): BridgeHttpServer.Response {
+        if (request.path.startsWith("/v1/live/")) return handleLive(request)
         if (request.method == "POST" && request.path == "/v1/pair") {
             if (_settings.value.linkTransport != LinkTransport.WIFI)
                 return response(403, JSONObject().put("error", "Switch HelperMic to Wi-Fi"))
@@ -367,12 +376,16 @@ class CompanionManager private constructor(context: Context) {
             return response(200, JSONObject().put("protocol", 1).put("ready", reason == null)
                 .put("version", BuildConfig.VERSION_NAME).put("reason", reason ?: "")
                 .put("chatTitle", chats.value.active?.title.orEmpty())
+                .put("liveSpeech", canLiveSpeech(_settings.value))
+                .put("liveAi", _settings.value.liveAi)
                 .put("busy", _bridge.value.activeJob?.status?.finished == false))
         }
         if (request.method == "POST" && request.path == "/v1/jobs") {
             try {
                 if (!_bridge.value.running) return response(503, JSONObject().put("error", "Связь выключена"))
                 val pcm = WavValidator.validate(request.body)
+                // Full WAV is the explicit fallback; discard an unfinished preview first.
+                liveSession?.cancel(); liveSession = null
                 diagnostics.event("WAV_RX", "Received valid PCM16 mono 16kHz; bytes=${request.body.size}; samples=${pcm.samples}")
                 val config = _settings.value
                 readinessError(config)?.let { return response(503, JSONObject().put("error", it)) }
@@ -405,21 +418,89 @@ class CompanionManager private constructor(context: Context) {
         return response(404, JSONObject().put("error", "Unknown endpoint"))
     }
 
+    private fun canLiveSpeech(config: AppSettings): Boolean =
+        config.liveSpeech && config.recognitionMode == RecognitionMode.ANDROID &&
+            config.linkTransport == LinkTransport.BLUETOOTH && android.os.Build.VERSION.SDK_INT >= 33
+
+    // Called only under monitor by the authenticated bridge. No pipe writes or
+    // inference on the RFCOMM thread; the bounded session owns its input channel.
+    private fun handleLive(request: BridgeHttpServer.Request): BridgeHttpServer.Response {
+        fun fail(status: Int, reason: String) = response(status, JSONObject().put("error", reason))
+        if (request.method != "POST" || _settings.value.linkTransport != LinkTransport.BLUETOOTH)
+            return fail(403, "Bluetooth live speech only")
+        if (request.path == "/v1/live/start") {
+            val config = _settings.value
+            if (request.body.isNotEmpty() || !canLiveSpeech(config)) return fail(409, "Live speech disabled")
+            readinessError(config)?.let { return fail(503, it) }
+            if (_bridge.value.activeJob?.status?.finished == false) return fail(429, "Previous job still active")
+            // Replacing an uncommitted preview cannot submit a duplicate AI request.
+            liveSession?.cancel()
+            val id = UUID.randomUUID().toString().replace("-", "")
+            val session = LiveSpeechSession(id, config, workScope, androidRecognizer)
+            liveSession = session
+            workScope.launch {
+                delay(75_000)
+                synchronized(monitor) {
+                    if (liveSession === session) { liveSession = null; session.cancel() }
+                }
+            }
+            return response(201, JSONObject().put("id", id))
+        }
+        val parts = request.path.removePrefix("/v1/live/").split('/')
+        val id = parts.firstOrNull().orEmpty()
+        if (!id.matches(Regex("[0-9a-f]{32}"))) return fail(400, "Invalid live ID")
+        val action = parts.getOrNull(1)
+        // The committed job uses the live session ID. Retrying FINISH after
+        // a lost ACK returns the existing job, even on a new RFCOMM connection.
+        if (action == "finish" && parts.size == 3 && request.body.isEmpty() && jobs.containsKey(id))
+            return response(202, JSONObject().put("id", id))
+        val session = liveSession?.takeIf { it.id == id } ?: return fail(404, "Live session expired")
+        return try {
+            when {
+                action == "chunk" && parts.size == 3 -> {
+                    val offset = parts[2].toIntOrNull() ?: return fail(400, "Invalid PCM offset")
+                    session.append(offset, request.body)
+                    response(200, JSONObject().put("received", session.size).put("partial", clippedUtf8(session.text, 1600)))
+                }
+                action == "cancel" && parts.size == 2 && request.body.isEmpty() -> {
+                    liveSession = null; session.cancel()
+                    response(200, JSONObject().put("ok", true))
+                }
+                action == "finish" && parts.size == 3 && request.body.isEmpty() -> {
+                    val expected = parts[2].toIntOrNull() ?: return fail(400, "Invalid PCM size")
+                    if (_bridge.value.activeJob?.status?.finished == false) return fail(429, "Previous job still active")
+                    val wav = session.finish(expected)
+                    liveSession = null
+                    try {
+                        val jobId = enqueue(session.config, wav, null, manual = false,
+                            targetChat = if (session.config.chatEnabled) chats.value.active else null,
+                            fixedId = id, liveResult = session.result)
+                        response(202, JSONObject().put("id", jobId))
+                    } catch (e: Exception) { session.cancel(); throw e }
+                }
+                else -> fail(400, "Invalid live route")
+            }
+        } catch (e: IllegalArgumentException) { fail(400, e.message ?: "Invalid PCM") }
+          catch (e: IllegalStateException) { fail(429, e.message ?: "Cannot accept live audio") }
+    }
+
     private fun enqueue(config: AppSettings, wav: ByteArray?, text: String?, manual: Boolean,
-        targetChat: SavedChat? = null, replaceId: String? = null): String {
+        targetChat: SavedChat? = null, replaceId: String? = null,
+        fixedId: String? = null, liveResult: Deferred<String>? = null): String {
         val job: VoiceJob
         val worker: Job
         synchronized(monitor) {
             check(wav == null || _bridge.value.running) { "Связь выключена. Включите HelperMic на телефоне." }
-            check(_bridge.value.activeJob?.status?.finished != false) { "Уже обрабатывается запись. Дождитесь ответа." }
+            check(liveSession == null && _bridge.value.activeJob?.status?.finished != false) { "Уже обрабатывается запись. Дождитесь ответа." }
             check(!manual || inbox.size < 10) { "Стик ещё не получил предыдущие ответы. Подключите его." }
             targetChat?.let { chatStore.checkCapacity(it, replaceId != null) }
-            val id = UUID.randomUUID().toString().replace("-", "")
+            val id = fixedId ?: UUID.randomUUID().toString().replace("-", "")
+            check(!jobs.containsKey(id)) { "Job already exists" }
             job = VoiceJob(id, System.currentTimeMillis(), chatId = targetChat?.id)
             jobs[id] = job
             diagnostics.event("JOB", "Queued job=${id.take(8)}; audioBytes=${wav?.size ?: 0}; offlineModel=${config.offlineModelId}; mode=${config.recognitionMode}")
             _bridge.update { it.copy(activeJob = job, phase = job.status.label, error = null) }
-            worker = workScope.launch(start = CoroutineStart.LAZY) { process(job.id, config, wav, text, manual, targetChat, replaceId) }
+            worker = workScope.launch(start = CoroutineStart.LAZY) { process(job.id, config, wav, text, manual, targetChat, replaceId, liveResult) }
             activeWorker = worker
             pruneJobs()
         }
@@ -428,7 +509,7 @@ class CompanionManager private constructor(context: Context) {
     }
 
     private suspend fun process(id: String, config: AppSettings, wav: ByteArray?, text: String?, manual: Boolean,
-        targetChat: SavedChat?, replaceId: String?) {
+        targetChat: SavedChat?, replaceId: String?, liveResult: Deferred<String>?) {
         val beganAt = SystemClock.elapsedRealtime()
         fun trace(stage: String, detail: String = "") {
             diagnostics.event(stage, "job=${id.take(8)} elapsed=${SystemClock.elapsedRealtime() - beganAt}ms ${detail}")
@@ -450,7 +531,16 @@ class CompanionManager private constructor(context: Context) {
                 val transcript = if (wav != null) {
                     updateJob(id) { it.copy(status = JobStatus.TRANSCRIBING) }
                     trace("ASR_START", "mode=${config.recognitionMode} model=${config.offlineModelId}")
-                    recognize(id, config, wav) { stage, detail -> trace(stage, detail) }
+                    val liveText = if (liveResult != null) {
+                        try { withTimeoutOrNull(12_000) { liveResult.await() } }
+                        catch (e: CancellationException) { currentCoroutineContext().ensureActive(); null }
+                        catch (e: Exception) { trace("LIVE_STT_FALLBACK", e.javaClass.simpleName); null }
+                        finally { if (!liveResult.isCompleted) liveResult.cancel() }
+                    } else null
+                    if (!liveText.isNullOrBlank()) {
+                        updateJob(id) { it.copy(recognitionSource = "Android · Live") }
+                        liveText
+                    } else recognize(id, config, wav) { stage, detail -> trace(stage, detail) }
                 } else text.orEmpty()
                 require(transcript.isNotBlank()) { "Речь не распознана. Поднесите стик ближе и попробуйте ещё раз." }
                 trace("ASR_DONE", "textChars=${transcript.length}")
@@ -458,7 +548,14 @@ class CompanionManager private constructor(context: Context) {
                 if (config.chatEnabled) {
                     updateJob(id) { it.copy(status = JobStatus.THINKING) }
                     trace("API_START", "chat request")
-                    val answer = api.chat(transcript, config, ChatLimits.context(targetChat, replaceId != null), targetChat?.prompt.orEmpty())
+                    var lastPreviewAt = 0L
+                    val answer = api.chat(transcript, config, ChatLimits.context(targetChat, replaceId != null), targetChat?.prompt.orEmpty()) { preview ->
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastPreviewAt >= 180) {
+                            lastPreviewAt = now
+                            updateJob(id) { it.copy(answer = clippedUtf8(preview, 24_000)) }
+                        }
+                    }
                     trace("API_DONE", "answerChars=${answer.length}")
                     // Persist the successful turn before publishing DONE.
                     if (targetChat != null) chatStore.complete(targetChat.id, transcript.trim(), answer, replaceId)
@@ -477,6 +574,7 @@ class CompanionManager private constructor(context: Context) {
             trace("JOB_ERROR", "errorType=${e.javaClass.simpleName}")
             updateJob(id) { it.copy(status = JobStatus.ERROR, error = friendlyError(e)) }
         } finally {
+            liveResult?.cancel()
             if (wakeLock.isHeld) wakeLock.release()
             trace("PROCESS_END")
             synchronized(monitor) {
