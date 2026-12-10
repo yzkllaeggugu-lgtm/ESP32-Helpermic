@@ -252,7 +252,7 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.5.7";
+constexpr char VERSION[] = "0.5.8";
 // Requested fixed phone-hotspot password. Public in repo and firmware.
 constexpr char HOTSPOT_PASSWORD[] = "987456654123";
 // Buffer two blocks ahead: the previous 320-sample capture loop emptied
@@ -434,16 +434,11 @@ void footer(const char *label) {
   ui.setFont(&fonts::Font0); ui.setTextSize(1); ui.setTextColor(MUTED);
   ui.setCursor(10, 119); ui.print(label);
 }
-// Native pixel sizes: the small math font must not be scaled below 1x.
-// 16 px uses a bold efont face; 24 px doubles the existing 12 px face.
+// Match the 12 px body text for math scripts and use native 16 px for main symbols.
 void selectMathFont(int size) {
-  if(size==16) {
-    ui.setFont(&fonts::efontCN_16_b);
-    ui.setTextSize(1);
-  } else {
-    ui.setFont(&fonts::efontCN_12);
-    ui.setTextSize(size>=24?2:1);
-  }
+  if(size>=16) ui.setFont(&fonts::efontCN_16_b);
+  else ui.setFont(&fonts::efontCN_12);
+  ui.setTextSize(1);
 }
 void selectBodyFont() {
   ui.setFont(&fonts::efontCN_12);
@@ -458,10 +453,9 @@ void paintMath(const stickmath::Box& box,int x,int baseline,uint16_t color) {
   for(const auto& op:box.ops) {
     if(op.line) {
       ui.drawLine(x+op.x,baseline+op.y,x+op.x2,baseline+op.y2,color);
-      // One additional pixel makes fraction rules and arrow heads legible.
-      const bool vertical=std::abs(op.y2-op.y)>std::abs(op.x2-op.x);
-      const int dx=vertical?1:0,dy=vertical?0:1;
-      ui.drawLine(x+op.x+dx,baseline+op.y+dy,x+op.x2+dx,baseline+op.y2+dy,color);
+      // Keep long horizontal rules prominent without bloating small arrow heads.
+      if(op.y==op.y2&&std::abs(op.x2-op.x)>=8)
+        ui.drawLine(x+op.x,baseline+op.y+1,x+op.x2,baseline+op.y2+1,color);
     } else {
       selectMathFont(op.size);
       ui.setCursor(x+op.x,baseline+op.y);
@@ -569,7 +563,7 @@ void draw() {
       const uint8_t style = i < lineStyles.size() ? lineStyles[i] : 0;
       stickmath::Box math;
       const bool formula = style == 4;
-      if (formula) math = stickmath::fit(lines[i].c_str(),measureMath,208,72);
+      if (formula) math = stickmath::fit(lines[i].c_str(),measureMath,218,72);
       const int h = formula && math.ok ? std::max(14,math.above+math.below+4) : 14;
       if (y+h>116) break;
       if (formula) ui.fillRoundRect(7,y-1,226,h,3,TFT_BLACK);
@@ -722,7 +716,7 @@ void showResult(const String &name, const String &text) {
     addWrapped(segment,style);
   };
   auto addMath = [&](const std::string& source) {
-    for(const auto& row:stickmath::wrap(source,measureMath,208,72)) {
+    for(const auto& row:stickmath::wrap(source,measureMath,218,72)) {
       if(lines.size()>=500)break;
       if(row.math) {lines.push_back(String(row.source.c_str()));lineStyles.push_back(4);}
       else {selectBodyFont();addWrapped(String(row.source.c_str()),2);}

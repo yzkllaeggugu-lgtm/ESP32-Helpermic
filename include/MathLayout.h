@@ -13,9 +13,9 @@ inline bool starts(const std::string&s,size_t p,const char*t){return p<=s.size()
 inline bool letter(char c){return(c>='a'&&c<='z')||(c>='A'&&c<='Z');}
 inline bool digit(char c){return c>='0'&&c<='9';}
 // Only use real bitmap font sizes, never fractional downscaling.
-constexpr int DISPLAY_SIZE=24, MIN_GLYPH_SIZE=12;
-inline int small(int n){return n>=24?16:12;}
-inline int fractionSize(int n){return n>=16?16:12;}
+constexpr int DISPLAY_SIZE=16, MIN_GLYPH_SIZE=12;
+inline int small(int){return MIN_GLYPH_SIZE;}
+inline int fractionSize(int){return MIN_GLYPH_SIZE;}
 inline void stroke(Box& b,int x,int y,int x2,int y2){if(b.ops.size()>=256){b.ok=false;return;}b.ops.push_back({true,x,y,x2,y2,0,{}});}
 inline void put(Box& b,const Box&a,int x,int y){
     b.w=std::max(b.w,x+a.w);b.above=std::max(b.above,a.above-y);b.below=std::max(b.below,a.below+y);
@@ -24,7 +24,7 @@ inline void put(Box& b,const Box&a,int x,int y){
 }
 inline Box glyph(const std::string&t,int n,Measure m){Box b;if(t.empty())return b;b.w=std::max(1,m(t,n))+1;b.above=n-2;b.below=2;b.ops.push_back({false,0,-b.above,0,0,n,t});return b;}
 inline Box fraction(const Box&a,const Box&b){Box r;r.w=std::max(a.w,b.w)+6;put(r,a,(r.w-a.w)/2,-5-a.below);put(r,b,(r.w-b.w)/2,2+b.above);stroke(r,0,-2,r.w-1,-2);return r;}
-inline Box scripts(const Box&b,const Box&sup,const Box&sub){Box r=b;if(sup.w)put(r,sup,b.w+1,-std::max(4,b.above-2)-sup.below);if(sub.w)put(r,sub,b.w+1,b.below+sub.above/2);if(!sup.ok||!sub.ok)r.ok=false;return r;}
+inline Box scripts(const Box&b,const Box&sup,const Box&sub){Box r=b;if(sup.w)put(r,sup,b.w+1,-std::max(4,b.above/2));if(sub.w)put(r,sub,b.w+1,b.below+std::max(2,sub.above/3));if(!sup.ok||!sub.ok)r.ok=false;return r;}
 inline Box radical(const Box&body,const Box&index,int n){Box r;int lead=std::max(n/2+3,index.w+3),top=-body.above-2,bottom=std::max(1,body.below-1);put(r,body,lead+1,0);if(index.w)put(r,index,0,top+index.above-2);r.above=std::max(r.above,-top);r.w=std::max(r.w,lead+body.w+2);stroke(r,0,-1,2,-1);stroke(r,2,-1,4,bottom);stroke(r,4,bottom,lead,top);stroke(r,lead,top,r.w-1,top);if(!index.ok)r.ok=false;return r;}
 inline Box arrow(int kind,int n,const Box&over=Box(),const Box&under=Box(),bool wide=false){
     Box r;r.w=std::max(wide?26:n+6,std::max(over.w,under.w)+6);r.above=n-2;r.below=3;
@@ -32,7 +32,7 @@ inline Box arrow(int kind,int n,const Box&over=Box(),const Box&under=Box(),bool 
     if(kind==3){horizontal(-6,false,true,true);horizontal(0,true,false,true);}
     else if(kind==4){horizontal(-5,false,false,false);horizontal(-1,false,false,false);stroke(r,r.w-2,-3,r.w-7,-7);stroke(r,r.w-2,-3,r.w-7,1);}
     else if(kind==5||kind==6){r.w=n;int x=n/2,a=-n+2,b=1;stroke(r,x,a,x,b);int tip=kind==5?a:b,tail=kind==5?tip+4:tip-4;stroke(r,x,tip,x-3,tail);stroke(r,x,tip,x+3,tail);}
-    else horizontal(-3,kind==1||kind==2,kind==0||kind==2,false);
+    else horizontal(-std::max(3,n/2-2),kind==1||kind==2,kind==0||kind==2,false);
     if(over.w)put(r,over,(r.w-over.w)/2,-8-over.below);
     if(under.w)put(r,under,(r.w-under.w)/2,3+under.above);
     if(!over.ok||!under.ok)r.ok=false;return r;
@@ -92,7 +92,7 @@ class Parser{
         if(k=="leftrightarrow"||k=="longleftrightarrow"||k=="Leftrightarrow")return arrow(2,n,{}, {},k.find("long")==0);
         if(k=="rightleftharpoons"||k=="leftrightharpoons"||k=="rightleftarrows")return arrow(3,n);
         if(k=="Rightarrow"||k=="Longrightarrow"||k=="implies")return arrow(4,n,{}, {},true);
-        if(k=="uparrow"||k=="downarrow")return arrow(k=="uparrow"?5:6,n);
+        if(k=="uparrow"||k=="downarrow")return arrow(k=="uparrow"?5:6,MIN_GLYPH_SIZE);
         if(k=="angle"||k=="measuredangle"||k=="perp"||k=="parallel"||k=="circ"||k=="degree"||k=="triangle"){
             Box b;b.w=n-1;b.above=n-2;b.below=2;int h=n-3,w=b.w-1;
             if(k=="circ"||k=="degree"){int r=std::max(5,n/2);b.w=r+1;b.above=r;b.below=1;stroke(b,2,-r,r-2,-r);stroke(b,0,-r+2,0,-2);stroke(b,r,-r+2,r,-2);stroke(b,2,0,r-2,0);stroke(b,0,-r+2,2,-r);stroke(b,r-2,-r,r,-r+2);stroke(b,0,-2,2,0);stroke(b,r,-2,r-2,0);}
@@ -124,7 +124,7 @@ class Parser{
         static const char* direct[][2]={{"→","rightarrow"},{"←","leftarrow"},{"↔","leftrightarrow"},{"⇌","rightleftharpoons"},{"⇒","Rightarrow"},{"↑","uparrow"},{"↓","downarrow"},{"∠","angle"},{"⟂","perp"},{"°","degree"},{"△","triangle"}};
         for(auto&v:direct)if(starts(s,pos,v[0])){pos+=std::char_traits<char>::length(v[0]);return command(v[1],n,d);}
         static const char* uni[][2]={{"⁰","0"},{"¹","1"},{"²","2"},{"³","3"},{"⁴","4"},{"⁵","5"},{"⁶","6"},{"⁷","7"},{"⁸","8"},{"⁹","9"},{"⁺","+"},{"⁻","-"},{"₀","0"},{"₁","1"},{"₂","2"},{"₃","3"},{"₄","4"},{"₅","5"},{"₆","6"},{"₇","7"},{"₈","8"},{"₉","9"},{"₊","+"},{"₋","-"}};
-        for(size_t i=0;i<sizeof(uni)/sizeof(uni[0]);++i)if(starts(s,pos,uni[i][0])){pos+=std::char_traits<char>::length(uni[i][0]);Box b=glyph(uni[i][1],small(n),measure),r;put(r,b,0,i<12?-n/2:3);return r;}
+        for(size_t i=0;i<sizeof(uni)/sizeof(uni[0]);++i)if(starts(s,pos,uni[i][0])){pos+=std::char_traits<char>::length(uni[i][0]);Box b=glyph(uni[i][1],small(n),measure),r;put(r,b,0,i<12?-std::max(4,(n-2)/2):5);return r;}
         if(s[pos]==' '||s[pos]=='\t'||s[pos]=='\r'||s[pos]=='\n'){++pos;Box b;b.w=std::max(2,n/4);return b;}
         return literal(n);
     }
@@ -140,7 +140,24 @@ public:
             char mark=s[pos++];Box a=argument(small(n),d+1);
             if(mark=='^'){if(sup.w)put(sup,a,sup.w,0);else sup=std::move(a);}
             else{if(sub.w)put(sub,a,sub.w,0);else sub=std::move(a);}
-        }return scripts(b,sup,sub);
+        }
+        Box r=scripts(b,sup,sub);
+        // Postfix markers stay attached to their preceding atom when wrapping.
+        while(pos<s.size()&&r.w&&r.ok){
+            size_t old=pos;
+            static const char* indices[]={ "⁰","¹","²","³","⁴","⁵","⁶","⁷","⁸","⁹","⁺","⁻","₀","₁","₂","₃","₄","₅","₆","₇","₈","₉","₊","₋" };
+            bool isIndex=false;for(auto u:indices)if(starts(s,pos,u)){isIndex=true;break;}
+            if(isIndex){Box a=atom(n,d);put(r,a,r.w,0);continue;}
+            spaces();
+            bool postfix=starts(s,pos,"↑")||starts(s,pos,"↓");
+            for(auto t:{"\\uparrow","\\downarrow"})if(starts(s,pos,t)){
+                size_t end=pos+std::char_traits<char>::length(t);
+                if(end==s.size()||!letter(s[end]))postfix=true;
+            }
+            if(!postfix){pos=old;break;}
+            Box a=atom(n,d);put(r,a,r.w+2,0);
+        }
+        return r;
     }
     Box sequence(int n,int d=0,char stop=0){
         Box r;if(d>12){r.ok=false;return r;}
@@ -149,22 +166,48 @@ public:
 };
 inline Box layout(const std::string&s,Measure m,int n=DISPLAY_SIZE){Parser p(s,m);return p.sequence(n);}
 inline bool fits(const Box&b,int w,int h){return b.ok&&b.w<=w&&b.above+b.below+4<=h;}
-inline Box fit(const std::string&s,Measure m,int w,int h){Box b;for(int n:{DISPLAY_SIZE,16,MIN_GLYPH_SIZE}){b=layout(s,m,n);if(fits(b,w,h))return b;}b.ok=false;return b;}
+inline Box fit(const std::string&s,Measure m,int w,int h){Box b;for(int n:{DISPLAY_SIZE,MIN_GLYPH_SIZE}){b=layout(s,m,n);if(fits(b,w,h))return b;}b.ok=false;return b;}
 struct Row{std::string source;bool math;};
 inline std::vector<Row> wrap(const std::string&input,Measure m,int width,int height){
-    std::string s=expandChem(input);std::vector<Row> rows;Parser p(s,m);size_t start=0;int w=0,a=0,b=0;
-    auto commit=[&](size_t end){if(end>start)rows.push_back({s.substr(start,end-start),true});start=end;w=a=b=0;};
+    std::string s=expandChem(input);std::vector<Row> rows;
+    if(s.empty())return rows;
+    if(s.size()<=256&&fits(fit(s,m,width,height),width,height)){
+        rows.push_back({s,true});return rows;
+    }
+    Parser p(s,m);size_t start=0,preferred=0;int w=0,a=0,b=0;
+    auto commit=[&](size_t end){
+        if(end>start)rows.push_back({s.substr(start,end-start),true});
+        start=end;preferred=end;w=a=b=0;
+    };
+    auto boundary=[&](size_t at){
+        if(at>=s.size())return false;
+        char c=s[at];
+        return c=='+'||c=='='||c=='-'||c=='<'||c=='>'||
+            starts(s,at,"\\rightarrow")||starts(s,at,"\\to")||
+            starts(s,at,"\\rightleftharpoons")||starts(s,at,"→")||starts(s,at,"⇌");
+    };
     while(p.pos<s.size()&&rows.size()<499){
-        size_t old=p.pos;Box box=p.next(DISPLAY_SIZE);
+        size_t old=p.pos;
+        if(old>start&&(boundary(old)||s[old-1]==' '||s[old-1]=='\t'))preferred=old;
+        Box box=p.next(DISPLAY_SIZE);
         if(p.pos<=old){rows.push_back({s.substr(old),false});return rows;}
-        if(w+box.w>width||std::max(a,box.above)+std::max(b,box.below)+4>height||!box.ok)commit(old);
-        if(!fits(box,width,height)){auto atom=s.substr(old,p.pos-old);rows.push_back({atom,fits(fit(atom,m,width,height),width,height)});start=p.pos;w=a=b=0;}
-        else{w+=box.w;a=std::max(a,box.above);b=std::max(b,box.below);}
-    }commit(p.pos);return rows;
+        if(w+box.w>width||std::max(a,box.above)+std::max(b,box.below)+4>height||!box.ok){
+            if(preferred>start&&preferred<old){
+                const size_t cut=preferred;commit(cut);p.pos=cut;continue;
+            }
+            commit(old);
+        }
+        if(!fits(box,width,height)){
+            auto atom=s.substr(old,p.pos-old);
+            rows.push_back({atom,fits(fit(atom,m,width,height),width,height)});
+            start=p.pos;preferred=start;w=a=b=0;
+        }else{w+=box.w;a=std::max(a,box.above);b=std::max(b,box.below);}
+    }
+    commit(p.pos);return rows;
 }
 inline bool bareMath(const std::string&s){
     if(s.find(char(96))!=std::string::npos)return false;
-    static const char* tags[]={"\\frac","\\dfrac","\\tfrac","\\sqrt","\\angle","\\ce{","\\mathrm","\\rightarrow","\\leftarrow","\\rightleftharpoons","\\xrightarrow","\\overset","\\sum","\\int","\\alpha","\\beta","\\pi","\\times","\\cdot","\\le","\\ge","\\neq","\\circ","\\sin","\\cos","\\tan","\\log","\\ln","\\vec","\\perp","\\parallel","→","⇌","∠","²","³","₂","₃","->","<=>"};
+    static const char* tags[]={"\\frac","\\dfrac","\\tfrac","\\sqrt","\\angle","\\ce{","\\mathrm","\\rightarrow","\\leftarrow","\\rightleftharpoons","\\xrightarrow","\\overset","\\sum","\\int","\\alpha","\\beta","\\pi","\\times","\\cdot","\\le","\\ge","\\neq","\\circ","\\sin","\\cos","\\tan","\\log","\\ln","\\vec","\\perp","\\parallel","→","⇌","↑","↓","∠","²","³","₂","₃","->","<=>","\\uparrow","\\downarrow"};
     for(auto t:tags)if(s.find(t)!=std::string::npos)return true;
     for(size_t i=1;i+1<s.size();++i)if((s[i]=='^'||s[i]=='_')&&(letter(s[i-1])||digit(s[i-1])||s[i-1]==')'||s[i-1]=='}')&&(digit(s[i+1])||s[i+1]=='{'||(s[i]=='_'&&letter(s[i+1]))))return true;
     return false;

@@ -6,7 +6,7 @@ static int measure(const std::string&s,int n){int count=0;for(unsigned char c:s)
 int main(){
     auto plain=layout("ab",measure),frac=layout(R"(\frac{a}{b})",measure);
     assert(frac.ok&&frac.above+frac.below>plain.above+plain.below&&frac.below>plain.below&&frac.ops.back().line);
-    for(const auto&op:frac.ops)if(!op.line)assert(op.size==16);
+    for(const auto&op:frac.ops)if(!op.line)assert(op.size==12);
     auto nested=layout(R"(\frac{1}{\frac{2}{3}})",measure);assert(nested.ok&&nested.below>frac.below);
     auto power=layout("x^{12}_3",measure);assert(power.ok&&power.above>plain.above&&power.below>plain.below);
     auto root=layout(R"(\sqrt[3]{x^2})",measure);assert(root.ok&&root.above>plain.above);
@@ -32,9 +32,21 @@ int main(){
     for(const auto&row:sine){
         assert(row.math);
         auto box=fit(row.source,measure,208,72);assert(fits(box,208,72));
-        for(const auto&op:box.ops)if(!op.line)assert(op.size==12||op.size==16||op.size==24);
+        for(const auto&op:box.ops)if(!op.line)assert(op.size==12||op.size==16);
     }
     for(const auto&op:nested.ops)if(!op.line)assert(op.size>=MIN_GLYPH_SIZE);
-    auto large=layout("x^2",measure);assert(large.ops.front().size==24);
+    auto large=layout("x^2",measure);assert(large.ops.front().size==16);
+    assert(large.ops.back().size==12);
+    // Compact reaction from the physical display.
+    auto reaction=wrap(R"(NH_3+HCl\rightarrow NH_4Cl\downarrow)",measure,218,72);
+    assert(reaction.size()==1&&reaction[0].math);
+    auto narrow=wrap(R"(NH_3+HCl\rightarrow NH_4Cl\downarrow)",measure,70,72);
+    for(const auto& row:narrow)assert(row.source!="\\downarrow"&&row.source!="↓");
+    auto attached=layout(R"(l\downarrow)",measure);
+    assert(attached.ok&&attached.w>measure("l",16));
+    auto up=layout(R"(\uparrow)",measure);assert(up.w==12&&up.above==10);
+    auto unicode=layout("x³",measure);assert(unicode.ops.back().size==12);
+    auto compact=fit(R"(\frac{a}{b})",measure,218,72);
+    assert(compact.ok&&compact.above+compact.below+4<=40);
     std::cout<<"Math layout tests passed\n";
 }

@@ -1,4 +1,9 @@
-# HelperMic 0.5.7
+# HelperMic 0.5.8
+
+## Firmware 0.5.8 — compact, readable formulas
+
+Feedback from the physical 240×135 display: the previous 24 px math text was too large. Main math symbols now use a native 16 px font; superscripts, subscripts, fraction contents and vertical arrows use native 12 px sizing (same as ordinary body text). No fractional scaling is used. Short equations may use 12 px throughout to fit on one row; longer equations prefer breaks at operators/spaces. Postfix gas/precipitate arrows and Unicode scripts remain attached to their preceding atom when wrapping. Android APK and transport are unchanged. Physical validation of the revised layout remains required.
+
 
 ## Firmware 0.5.7 — readable formulas
 
