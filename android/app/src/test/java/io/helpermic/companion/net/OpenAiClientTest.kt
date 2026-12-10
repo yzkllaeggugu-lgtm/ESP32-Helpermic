@@ -30,7 +30,7 @@ class OpenAiClientTest {
 
     @Test fun chatUsesConfiguredRouteKeyModelAndUserText() = runBlocking {
         server.enqueue(MockResponse().setBody("{\"choices\":[{\"message\":{\"content\":\"Ответ по-русски\"}}]}"))
-        assertEquals("Ответ по-русски", api.chat("Что такое Wi-Fi?", settings))
+        assertEquals("Ответ по-русски", api.chat("Что такое Wi-Fi?", settings.copy(liveAi = false)))
         val request = server.takeRequest(2, TimeUnit.SECONDS)!!
         assertEquals("/v1/chat/completions", request.path)
         assertEquals("Bearer test-chat-key", request.getHeader("Authorization"))
@@ -38,6 +38,22 @@ class OpenAiClientTest {
         assertEquals("my-russian-model", payload.getString("model"))
         assertFalse(payload.getBoolean("stream"))
         assertEquals("Что такое Wi-Fi?", payload.getJSONArray("messages").getJSONObject(1).getString("content"))
+    }
+
+    @Test fun streamingChatDeliversPartialTextWithoutSecondRequest() = runBlocking {
+        server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream")
+            .setChunkedBody(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"}}]}\n\n" +
+                "data: {\"choices\":[{\"delta\":{\"content\":\" мир\"}}]}\n\n" +
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+                "data: [DONE]\n\n", 7))
+        val previews = mutableListOf<String>()
+        val answer = api.chat("Вопрос", settings.copy(liveAi = true), onPreview = { previews.add(it) })
+        assertEquals("Привет мир", answer)
+        assertEquals(listOf("Привет", "Привет мир"), previews)
+        val request = server.takeRequest(2, TimeUnit.SECONDS)!!
+        assertTrue(JSONObject(request.body.readUtf8()).getBoolean("stream"))
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun speechUploadIsWavMultipartWithRussianLanguage() = runBlocking {
