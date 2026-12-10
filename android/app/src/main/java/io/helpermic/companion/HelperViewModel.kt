@@ -31,6 +31,7 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
     val diagnostics = manager.diagnostics
     val savedAudio = diagnostics.audio
     val notes = manager.noteStore.notes
+    val chats = manager.chats
     val diagnosticEvents = diagnostics.events
     private val _operation = MutableStateFlow<String?>(null)
     val operation = _operation.asStateFlow()
@@ -115,6 +116,32 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
         announce("Модель удалена")
     }
     fun clearHistory() { manager.clearHistory() }
+    fun newChat(onOpen: (String) -> Unit = {}) = operation("Создаём чат…") {
+        val chat = withContext(Dispatchers.IO) { manager.newChat() }
+        onOpen(chat.id)
+    }
+    fun selectChat(id: String, onOpen: (String) -> Unit = {}) = operation("Открываем чат…") {
+        val chat = withContext(Dispatchers.IO) { manager.selectChat(id) }
+        onOpen(chat.id)
+    }
+    fun quickChat(onOpen: () -> Unit = {}) = operation("Быстрый режим…") {
+        withContext(Dispatchers.IO) { manager.quickChat() }
+        onOpen()
+    }
+    fun updateChat(id: String, title: String, depth: Int, prompt: String, onSaved: () -> Unit = {}) =
+        operation("Сохраняем чат…") {
+            withContext(Dispatchers.IO) { manager.changeChat(id, title, depth, prompt) }
+            onSaved()
+        }
+    fun removeChat(id: String, onDeleted: () -> Unit = {}) = operation("Удаляем чат…") {
+        withContext(Dispatchers.IO) { manager.deleteChat(id) }
+        onDeleted()
+    }
+    fun sendChat(id: String?, text: String, regenerate: Boolean = false, onAccepted: () -> Unit = {}) =
+        operation("Отправляем запрос…") {
+            withContext(Dispatchers.IO) { manager.submitChatText(id, text, regenerate) }
+            onAccepted()
+        }
     fun saveNote(id: String?, title: String, text: String, onSaved: () -> Unit = {}) = operation("Сохраняем заметку…") {
         withContext(Dispatchers.IO) { manager.noteStore.upsert(id, title, text) }
         onSaved()

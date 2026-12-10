@@ -13,6 +13,9 @@ import io.helpermic.companion.data.BondedStick
 import io.helpermic.companion.data.BridgeState
 import io.helpermic.companion.data.JobStatus
 import io.helpermic.companion.data.LinkTransport
+import io.helpermic.companion.data.ChatStore
+import io.helpermic.companion.data.ChatLimits
+import io.helpermic.companion.data.SavedChat
 import io.helpermic.companion.data.NoteStore
 import io.helpermic.companion.data.NoteLimits
 import io.helpermic.companion.data.RecognitionMode
@@ -57,6 +60,8 @@ class CompanionManager private constructor(context: Context) {
     private val androidRecognizer = AndroidSpeechRecognizer(app)
     val diagnostics = DiagnosticStore(app)
     val noteStore = NoteStore(app)
+    private val chatStore = ChatStore(app)
+    val chats = chatStore.state
     private val api = OpenAiClient()
     private val provisioner = DeviceProvisioner(app)
     private val workScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -174,6 +179,35 @@ class CompanionManager private constructor(context: Context) {
         ApiUrls.base(config.apiBaseUrl)
         ApiUrls.validateKey(config.apiKey)
         return api.test(config)
+    }
+
+    // Serialize chat mutations with admission to the single inference worker.
+    private fun <T> mutateChat(action: () -> T): T = synchronized(monitor) {
+        check(_bridge.value.activeJob?.status?.finished != false) { "Дождись завершения ответа" }
+        action()
+    }
+    fun newChat(): SavedChat = mutateChat { chatStore.create() }
+    fun selectChat(id: String): SavedChat = mutateChat { chatStore.select(id) }
+    fun resumeChat(): SavedChat = mutateChat { chatStore.resume() }
+    fun quickChat() = mutateChat { chatStore.quick() }
+    fun changeChat(id: String, title: String, depth: Int, prompt: String) = mutateChat {
+        chatStore.settings(id, title, depth, prompt)
+    }
+    fun deleteChat(id: String) = mutateChat { chatStore.delete(id) }
+
+    // Phone-only text entry needs neither a live stick nor its audio model.
+    fun submitChatText(chatId: String?, text: String, regenerate: Boolean = false): String = synchronized(monitor) {
+        val config = _settings.value
+        require(config.chatEnabled) { "Сначала включи ответ ИИ во вкладке API" }
+        validateChat(config)
+        check(_bridge.value.activeJob?.status?.finished != false) { "Дождись завершения ответа" }
+        val chat = if (chatId == null) null else chatStore.find(chatId) ?: error("Чат не найден")
+        val last = if (regenerate) chat?.turns?.lastOrNull() ?: error("Нет ответа для повтора") else null
+        val value = (last?.question ?: text).trim()
+        require(value.isNotEmpty() && value.length <= 6_000 && value.toByteArray(Charsets.UTF_8).size <= 12_000) {
+            "Введите от 1 до 6000 символов (до 12 КБ)"
+        }
+        enqueue(config, null, value, manual = false, targetChat = chat, replaceId = last?.id)
     }
 
     /** Optional programmatic diagnostic; the production voice path receives audio from the stick. */
@@ -299,6 +333,26 @@ class CompanionManager private constructor(context: Context) {
                 response(500, JSONObject().put("error", "Cannot save pairing"))
             }
         }
+        // All of these routes pass through the existing authenticated link.
+        if (request.method == "GET" && request.path == "/v1/chats") {
+            return try { response(200, chatStore.listForStick()) }
+            catch (e: Exception) { response(500, JSONObject().put("error", friendlyError(e))) }
+        }
+        if (request.method == "POST" && (request.path in listOf("/v1/chats/new", "/v1/chats/resume", "/v1/chats/quick") ||
+                request.path.matches(Regex("/v1/chats/[0-9a-f]{32}/select")))) {
+            if (request.body.isNotEmpty()) return response(400, JSONObject().put("error", "Expected empty body"))
+            return try {
+                val json = when (request.path) {
+                    "/v1/chats/new" -> chatStore.detailForStick(newChat())
+                    "/v1/chats/resume" -> chatStore.detailForStick(resumeChat())
+                    "/v1/chats/quick" -> { quickChat(); JSONObject().put("quick", true) }
+                    else -> chatStore.detailForStick(selectChat(request.path.removePrefix("/v1/chats/").removeSuffix("/select")))
+                }
+                response(200, json)
+            } catch (e: Exception) {
+                response(409, JSONObject().put("error", friendlyError(e)))
+            }
+        }
         if (request.method == "GET" && request.path == "/v1/notes") {
             return response(200, noteStore.listForStick())
         }
@@ -312,6 +366,7 @@ class CompanionManager private constructor(context: Context) {
             val reason = readinessError(_settings.value)
             return response(200, JSONObject().put("protocol", 1).put("ready", reason == null)
                 .put("version", BuildConfig.VERSION_NAME).put("reason", reason ?: "")
+                .put("chatTitle", chats.value.active?.title.orEmpty())
                 .put("busy", _bridge.value.activeJob?.status?.finished == false))
         }
         if (request.method == "POST" && request.path == "/v1/jobs") {
@@ -321,7 +376,10 @@ class CompanionManager private constructor(context: Context) {
                 diagnostics.event("WAV_RX", "Received valid PCM16 mono 16kHz; bytes=${request.body.size}; samples=${pcm.samples}")
                 val config = _settings.value
                 readinessError(config)?.let { return response(503, JSONObject().put("error", it)) }
-                val id = enqueue(config, request.body, null, manual = false)
+                if (config.chatEnabled) check(chats.value.error == null) { chats.value.error ?: "Чаты недоступны" }
+                // Snapshot the active conversation when the WAV is accepted.
+                val id = enqueue(config, request.body, null, manual = false,
+                    targetChat = if (config.chatEnabled) chats.value.active else null)
                 return response(202, JSONObject().put("id", id))
             } catch (e: IllegalStateException) {
                 return response(429, JSONObject().put("error", e.message ?: "Дождитесь предыдущей записи"))
@@ -347,19 +405,21 @@ class CompanionManager private constructor(context: Context) {
         return response(404, JSONObject().put("error", "Unknown endpoint"))
     }
 
-    private fun enqueue(config: AppSettings, wav: ByteArray?, text: String?, manual: Boolean): String {
+    private fun enqueue(config: AppSettings, wav: ByteArray?, text: String?, manual: Boolean,
+        targetChat: SavedChat? = null, replaceId: String? = null): String {
         val job: VoiceJob
         val worker: Job
         synchronized(monitor) {
             check(wav == null || _bridge.value.running) { "Связь выключена. Включите HelperMic на телефоне." }
             check(_bridge.value.activeJob?.status?.finished != false) { "Уже обрабатывается запись. Дождитесь ответа." }
             check(!manual || inbox.size < 10) { "Стик ещё не получил предыдущие ответы. Подключите его." }
+            targetChat?.let { chatStore.checkCapacity(it, replaceId != null) }
             val id = UUID.randomUUID().toString().replace("-", "")
-            job = VoiceJob(id, System.currentTimeMillis())
+            job = VoiceJob(id, System.currentTimeMillis(), chatId = targetChat?.id)
             jobs[id] = job
             diagnostics.event("JOB", "Queued job=${id.take(8)}; audioBytes=${wav?.size ?: 0}; offlineModel=${config.offlineModelId}; mode=${config.recognitionMode}")
             _bridge.update { it.copy(activeJob = job, phase = job.status.label, error = null) }
-            worker = workScope.launch(start = CoroutineStart.LAZY) { process(job.id, config, wav, text, manual) }
+            worker = workScope.launch(start = CoroutineStart.LAZY) { process(job.id, config, wav, text, manual, targetChat, replaceId) }
             activeWorker = worker
             pruneJobs()
         }
@@ -367,7 +427,8 @@ class CompanionManager private constructor(context: Context) {
         return job.id
     }
 
-    private suspend fun process(id: String, config: AppSettings, wav: ByteArray?, text: String?, manual: Boolean) {
+    private suspend fun process(id: String, config: AppSettings, wav: ByteArray?, text: String?, manual: Boolean,
+        targetChat: SavedChat?, replaceId: String?) {
         val beganAt = SystemClock.elapsedRealtime()
         fun trace(stage: String, detail: String = "") {
             diagnostics.event(stage, "job=${id.take(8)} elapsed=${SystemClock.elapsedRealtime() - beganAt}ms ${detail}")
@@ -397,8 +458,10 @@ class CompanionManager private constructor(context: Context) {
                 if (config.chatEnabled) {
                     updateJob(id) { it.copy(status = JobStatus.THINKING) }
                     trace("API_START", "chat request")
-                    val answer = api.chat(transcript, config)
+                    val answer = api.chat(transcript, config, ChatLimits.context(targetChat, replaceId != null), targetChat?.prompt.orEmpty())
                     trace("API_DONE", "answerChars=${answer.length}")
+                    // Persist the successful turn before publishing DONE.
+                    if (targetChat != null) chatStore.complete(targetChat.id, transcript.trim(), answer, replaceId)
                     updateJob(id) { it.copy(status = JobStatus.DONE, answer = clippedUtf8(answer, 24_000)) }
                 } else updateJob(id) { it.copy(status = JobStatus.DONE) }
             }

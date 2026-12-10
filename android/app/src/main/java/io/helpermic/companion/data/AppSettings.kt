@@ -40,6 +40,7 @@ data class VoiceJob(
     val error: String = "",
     val recognitionSource: String = "",
     val warning: String = "",
+    val chatId: String? = null,
 )
 
 data class BridgeState(

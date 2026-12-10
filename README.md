@@ -1,4 +1,6 @@
-# HelperMic 0.5.8
+# HelperMic 0.6.0
+
+Android and firmware 0.6.0: double M5 opens the main menu. Continue, New chat, My chats, Quick request, Notes, Settings and Back. B cycles, M5 selects, hold B returns. Chats are stored only in Android private storage; the stick retrieves temporary summaries and the most recent exchange. Android Chats tab supports text input, editing, deletion, regeneration, per-chat prompt and context depth. Quick mode sends no previous turns. Limits: 50 chats, 200 turns per chat, 500 total, context up to 16 KB. Existing math rendering is retained. Install both updated components. Hardware validation is required.
 
 ## Firmware 0.5.8 — compact, readable formulas
 

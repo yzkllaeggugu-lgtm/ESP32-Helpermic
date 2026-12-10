@@ -127,7 +127,7 @@ private fun HelperTheme(content: @Composable () -> Unit) {
 private enum class Tab(val title: String, val icon: ImageVector) {
     DEVICE("Стик", Icons.Rounded.Sensors), SPEECH("Речь", Icons.Rounded.GraphicEq),
     API("API", Icons.Rounded.Tune), HISTORY("История", Icons.Rounded.History),
-    NOTES("Заметки", Icons.Filled.Edit)
+    NOTES("Заметки", Icons.Filled.Edit), CHATS("Чаты", Icons.Rounded.History)
 }
 
 @Composable
@@ -141,6 +141,7 @@ private fun HelperApp(vm: HelperViewModel) {
     val audioFiles by vm.savedAudio.collectAsStateWithLifecycle()
     val diagnosticLines by vm.diagnosticEvents.collectAsStateWithLifecycle()
     val notes by vm.notes.collectAsStateWithLifecycle()
+    val chats by vm.chats.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(Tab.DEVICE.ordinal) }
     val currentTab = Tab.entries.getOrElse(tab) { Tab.DEVICE }
     var showHelp by rememberSaveable { mutableStateOf(false) }
@@ -231,6 +232,7 @@ private fun HelperApp(vm: HelperViewModel) {
                             exportLogs.launch("helpermic-diagnostics.txt")
                         })
                     Tab.NOTES -> NotesScreen(notes, operation, vm)
+                    Tab.CHATS -> ChatsScreen(chats, bridge, operation, vm)
                 }
             }
         }
@@ -245,7 +247,7 @@ private fun HelperApp(vm: HelperViewModel) {
                 Text("Bluetooth передаёт запись со стика на телефон без точки доступа. Телефон распознаёт речь и отправляет текст в API через свою обычную сеть, включая VPN. WDTT менять не нужно.")
                 Text("Для первого сопряжения удерживай B 5 секунд. В настройках Bluetooth телефона выбери HelperMic и сравни код на обоих экранах: M5 — подтвердить, B — отклонить. Затем выбери стик в приложении и включи связь.")
                 Text("Wi-Fi остаётся дополнительным режимом. Короткое B на экране настройки стика переключает Bluetooth и Wi-Fi. Для работы без интернета скачай модель речи и отключи ответ ИИ.")
-                Text("Заметки можно создавать и редактировать во вкладке «Заметки». Два коротких нажатия M5 открывают их список на подключённом стике.")
+                Text("Заметки можно создавать и редактировать во вкладке «Заметки». Два коротких нажатия M5 открывают меню чатов и заметок.")
                 Text("Яндекс-клавиатура не принимает запись стика через публичный API. Локальный Whisper работает с самой записью; микрофон телефона приложению не нужен.", color = Muted)
                 Text("HelperMic ${BuildConfig.VERSION_NAME} · Android 10+ · ARM64\nWhisper.cpp / GGML — MIT. Модели Whisper — MIT. Лицензии включены в APK.", fontSize = 12.sp, color = Muted)
             }
@@ -642,6 +644,100 @@ private fun ApiScreen(settings: AppSettings, operation: String?, vm: HelperViewM
     }
 }
 
+
+
+@Composable
+private fun ChatsScreen(state: ChatState, bridge: BridgeState, operation: String?, vm: HelperViewModel) {
+    var opened by rememberSaveable { mutableStateOf<String?>(null) }
+    var quick by rememberSaveable { mutableStateOf(false) }
+    var draft by rememberSaveable { mutableStateOf("") }
+    var editing by rememberSaveable { mutableStateOf(false) }
+    var deleting by rememberSaveable { mutableStateOf(false) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var prompt by rememberSaveable { mutableStateOf("") }
+    var depth by rememberSaveable { mutableIntStateOf(8) }
+    val chat = state.chats.firstOrNull { it.id == opened }
+    val busy = operation != null || bridge.activeJob?.status?.finished == false
+    val current = bridge.activeJob
+    val configured by vm.settings.collectAsStateWithLifecycle()
+    Column(Modifier.fillMaxSize().padding(12.dp)) {
+        if (state.error != null) Text(state.error, color = Danger)
+        if (chat == null && !quick) {
+            Text("Чаты", style = MaterialTheme.typography.headlineLarge)
+            Text("Активный на стике: " + (state.active?.title ?: "Быстрый режим"), color = Muted)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(enabled = !busy && state.error == null, onClick = { vm.newChat { opened = it; draft = "" } }) { Text("Новый чат") }
+                OutlinedButton(enabled = !busy, onClick = { vm.quickChat { quick = true; draft = "" } }) { Text("Быстрый") }
+            }
+            if (state.chats.isEmpty()) Text("Создай чат, чтобы ИИ запоминал предыдущие сообщения.", color = Muted)
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(state.chats, key = { it.id }) { item ->
+                    SurfaceCard {
+                        Text(item.title, fontWeight = FontWeight.Bold)
+                        Text(item.turns.size.toString() + " диалогов · " + (if (state.activeId == item.id) "Активный" else "Сохранён"), color = Muted)
+                        TextButton(enabled = !busy, onClick = { vm.selectChat(item.id) { opened = it; draft = "" } }) { Text("Открыть") }
+                    }
+                }
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { opened = null; quick = false; draft = "" }) { Text("Назад") }
+                Text(chat?.title ?: "Быстрый запрос", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (chat != null) {
+                    TextButton(enabled = !busy, onClick = { name = chat.title; prompt = chat.prompt; depth = chat.depth; editing = true }) { Text("Правка") }
+                    IconButton(enabled = !busy, onClick = { deleting = true }) { Icon(Icons.Rounded.DeleteOutline, "Удалить") }
+                }
+            }
+            if (chat != null && state.activeId != chat.id) {
+                TextButton(enabled = !busy, onClick = { vm.selectChat(chat.id) }) { Text("Выбрать этот чат на стике") }
+            }
+            val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+            val showJob = current != null && current.chatId == chat?.id && (quick || !current.status.finished || current.status == JobStatus.ERROR)
+            val itemCount = (chat?.turns?.size ?: 0) + if (showJob) 1 else 0
+            LaunchedEffect(opened, itemCount, current?.status) {
+                if (itemCount > 0) listState.scrollToItem(itemCount - 1)
+            }
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(chat?.turns.orEmpty(), key = { it.id }) { turn ->
+                    SurfaceCard {
+                        Text(turn.question, color = Lime)
+                        Spacer(Modifier.height(6.dp))
+                        FormattedAnswer(turn.answer, compact = false)
+                    }
+                }
+                if (current != null && showJob) {
+                    item {
+                        Text(current.status.label, color = Muted)
+                        if (current.transcript.isNotBlank()) Text(current.transcript)
+                        if (current.answer.isNotBlank()) FormattedAnswer(current.answer, compact = false)
+                        if (current.error.isNotBlank()) Text(current.error, color = Danger)
+                    }
+                }
+            }
+            if (!configured.chatEnabled) Text("Включи ответ ИИ во вкладке API.", color = Danger)
+            if (chat != null && chat.turns.isNotEmpty()) TextButton(enabled = !busy && configured.chatEnabled, onClick = { vm.sendChat(chat.id, "", true) }) { Text("Повторить последний ответ") }
+            OutlinedTextField(draft, { if (it.length <= 6000) draft = it }, Modifier.fillMaxWidth(), label = { Text("Сообщение") }, maxLines = 4)
+            Button(enabled = !busy && configured.chatEnabled && draft.isNotBlank(), onClick = { vm.sendChat(chat?.id, draft) { draft = "" } }, modifier = Modifier.fillMaxWidth()) { Text("Отправить") }
+        }
+    }
+    if (editing && chat != null) AlertDialog(
+        onDismissRequest = { editing = false }, title = { Text("Настройки чата") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+            OutlinedTextField(name, { name = it }, label = { Text("Название") })
+            Text("Глубина контекста: " + depth)
+            Slider(depth.toFloat(), { depth = it.toInt().coerceIn(1,20) }, valueRange = 1f..20f, steps = 18)
+            OutlinedTextField(prompt, { if (it.length <= 1500) prompt = it }, label = { Text("Системный промпт") })
+        } },
+        confirmButton = { TextButton(enabled = !busy && name.isNotBlank(), onClick = { vm.updateChat(chat.id, name, depth, prompt) { editing = false } }) { Text("Сохранить") } },
+        dismissButton = { TextButton(onClick = { editing = false }) { Text("Отмена") } }
+    )
+    if (deleting && chat != null) AlertDialog(
+        onDismissRequest = { deleting = false }, title = { Text("Удалить чат?") },
+        text = { Text("Переписка будет удалена с телефона.") },
+        confirmButton = { TextButton(enabled = !busy, onClick = { vm.removeChat(chat.id) { deleting = false; opened = null } }) { Text("Удалить") } },
+        dismissButton = { TextButton(onClick = { deleting = false }) { Text("Отмена") } }
+    )
+}
 
 @Composable
 private fun NotesScreen(notes: List<HelperNote>, operation: String?, vm: HelperViewModel) {

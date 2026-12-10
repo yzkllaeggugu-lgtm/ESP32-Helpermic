@@ -1,6 +1,7 @@
 package io.helpermic.companion.net
 
 import io.helpermic.companion.data.AppSettings
+import io.helpermic.companion.data.ChatTurn
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -36,18 +37,24 @@ internal class OpenAiClient {
             ?: throw IOException("Сервер распознавания не вернул текст")
     }
 
-    suspend fun chat(text: String, settings: AppSettings): String {
+    suspend fun chat(text: String, settings: AppSettings, history: List<ChatTurn> = emptyList(),
+        customPrompt: String = ""): String {
+        val system = "Отвечай по-русски, ясно и кратко. Поддерживаются Markdown: заголовки, " +
+            "жирный и курсив, списки, цитаты, ссылки, inline-код и блоки кода; " +
+            "для математики используй LaTeX в \\(...\\) или \\[...\\]. " +
+            "По возможности укладывайся в 1200 символов: ответ также виден на маленьком экране M5Stick."
+        val messages = JSONArray().put(JSONObject().put("role", "system").put("content",
+            system + if (customPrompt.isBlank()) "" else "\n\nНастройки этого чата:\n$customPrompt"))
+        for (turn in history) {
+            messages.put(JSONObject().put("role", "user").put("content", turn.question))
+            messages.put(JSONObject().put("role", "assistant").put("content", turn.answer))
+        }
+        messages.put(JSONObject().put("role", "user").put("content", text))
         val payload = JSONObject().apply {
             put("model", settings.chatModel.trim())
             put("stream", false)
             put("max_tokens", 700)
-            put("messages", JSONArray()
-                .put(JSONObject().put("role", "system").put("content",
-                    "Отвечай по-русски, ясно и кратко. Поддерживаются Markdown: заголовки, " +
-                        "жирный и курсив, списки, цитаты, ссылки, inline-код и блоки кода; " +
-                        "для математики используй LaTeX в $...$ или $...$. " +
-                        "По возможности укладывайся в 1200 символов: ответ также виден на маленьком экране M5Stick."))
-                .put(JSONObject().put("role", "user").put("content", text)))
+            put("messages", messages)
         }
         val request = authorized(Request.Builder().url(ApiUrls.endpoint(settings.apiBaseUrl, "chat/completions")), settings.apiKey)
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()

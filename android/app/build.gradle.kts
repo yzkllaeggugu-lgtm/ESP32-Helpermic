@@ -13,8 +13,8 @@ android {
         applicationId = "io.helpermic.companion"
         minSdk = 29
         targetSdk = 35
-        versionCode = 58
-        versionName = "0.5.8"
+        versionCode = 60
+        versionName = "0.6.0"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake { cppFlags += "-std=c++17" }

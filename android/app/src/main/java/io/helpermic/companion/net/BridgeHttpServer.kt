@@ -106,11 +106,13 @@ class BridgeHttpServer(
             if (method == "GET" && path.startsWith("/v1/notes/") && !path.matches(Regex("/v1/notes/[0-9a-f]{32}"))) throw HttpError(400)
             if (method == "POST") {
                 val isAck = path.matches(Regex("/v1/inbox/[0-9a-f]{32}/ack"))
+                val chatAction = path in listOf("/v1/chats/new", "/v1/chats/resume", "/v1/chats/quick") ||
+                    path.matches(Regex("/v1/chats/[0-9a-f]{32}/select"))
                 if (pairingRequest) {
                     if (bodySize > 512) throw HttpError(413)
                     if (headers["content-type"]?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.US) != "application/json")
                         throw HttpError(415)
-                } else if (isAck) {
+                } else if (isAck || chatAction) {
                     if (bodySize != 0) throw HttpError(400)
                 } else if (path != "/v1/jobs" ||
                     headers["content-type"]?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.US) != "audio/wav") {

@@ -252,7 +252,7 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.5.8";
+constexpr char VERSION[] = "0.6.0";
 // Requested fixed phone-hotspot password. Public in repo and firmware.
 constexpr char HOTSPOT_PASSWORD[] = "987456654123";
 // Buffer two blocks ahead: the previous 320-sample capture loop emptied
@@ -288,6 +288,14 @@ struct PhoneNote { String id, title; };
 std::vector<PhoneNote> phoneNotes;
 bool notesMenu = false, notesViewing = false, notesLoading = false, pendingNotesMenu = false;
 size_t selectedNote = 0;
+// Temporary display state only: the phone owns chat IDs, history and context.
+static const char *const MENU_ITEMS[] = {"Continue chat", "New chat", "My chats", "Quick request", "Notes", "Settings", "Back"};
+constexpr size_t MENU_COUNT = sizeof(MENU_ITEMS) / sizeof(MENU_ITEMS[0]);
+struct ChatSummary { String id, title; unsigned count; };
+std::vector<ChatSummary> phoneChats;
+String activeChatTitle, menuError;
+bool mainMenu = false, chatsMenu = false, chatsLoading = false;
+size_t selectedMenu = 0, selectedChat = 0;
 uint32_t lastShortM5 = 0;
 constexpr uint32_t DOUBLE_CLICK_MS = 370;
 struct NearbyWifi { String name; int16_t rssi; bool open; };
@@ -325,7 +333,7 @@ std::vector<String> lines;
 std::vector<uint8_t> lineStyles;
 size_t topLine = 0, visibleResultEnd = 0;
 
-enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording, BluetoothHello, Pairing, NotesList, NoteDetail };
+enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording, BluetoothHello, Pairing, NotesList, NoteDetail, ChatsList, ChatAction };
 enum class JobStage : uint8_t { Connecting, Uploading, Queued, Transcribing, Thinking };
 struct WorkerState {
   bool active = false, finished = false, success = false, ready = false;
@@ -464,6 +472,14 @@ void paintMath(const stickmath::Box& box,int x,int baseline,uint16_t color) {
   }
   selectBodyFont();
 }
+String fitLabel(String label, int width) {
+  while (label.length() && ui.textWidth(label.c_str()) > width) {
+    size_t end = label.length() - 1;
+    while (end && (uint8_t(label[end]) & 0xC0) == 0x80) --end;
+    label.remove(end);
+  }
+  return label;
+}
 void draw() {
   if (!uiReady) return;
   header();
@@ -507,6 +523,32 @@ void draw() {
       }
     }
     footer("M5 select   B next   Hold B back");
+  } else if (mainMenu || chatsMenu) {
+    selectBodyFont();
+    ui.setTextColor(UI_BLUE); ui.setCursor(10, 29);
+    ui.print(mainMenu ? "MAIN MENU" : "PHONE CHATS");
+    ui.setTextColor(MUTED); ui.setCursor(160, 29);
+    ui.printf("%u/%u", unsigned(mainMenu ? selectedMenu + 1 : (phoneChats.empty() ? 0 : selectedChat + 1)),
+        unsigned(mainMenu ? MENU_COUNT : phoneChats.size()));
+    const size_t count = mainMenu ? MENU_COUNT : phoneChats.size();
+    const size_t selected = mainMenu ? selectedMenu : selectedChat;
+    if (chatsMenu && chatsLoading) {
+      ui.setCursor(10, 59); ui.print("Loading from phone...");
+    } else if (chatsMenu && phoneChats.empty()) {
+      ui.setCursor(10, 59); ui.print("No chats. Create a new one.");
+    } else {
+      const size_t first = (selected / 4) * 4;
+      for (size_t j = 0; j < 4 && first + j < count; ++j) {
+        size_t i = first + j; int y = 44 + int(j) * 17;
+        if (i == selected) ui.fillRoundRect(7, y - 2, 226, 17, 4, 0x214C);
+        ui.setTextColor(i == selected ? TFT_WHITE : MUTED);
+        ui.setCursor(12, y);
+        String label = mainMenu ? String(MENU_ITEMS[i]) : phoneChats[i].title;
+        ui.print(fitLabel(label, mainMenu ? 212 : 177));
+        if (!mainMenu) { ui.setCursor(194, y); ui.printf("%u", phoneChats[i].count); }
+      }
+    }
+    footer(menuError.isEmpty() ? "M5 select  B next  Hold B back" : menuError.c_str());
   } else if (notesMenu) {
     ui.setTextColor(UI_BLUE); ui.setCursor(10, 31); ui.print("PHONE NOTES");
     ui.setTextColor(MUTED); ui.setCursor(165, 31);
@@ -576,7 +618,7 @@ void draw() {
       }
       y+=h;visibleResultEnd=i+1;
     }
-    footer(notesViewing ? "M5 up  B down  Hold B: notes" : "M5 up / hold REC   B down");
+    footer(notesViewing ? "M5 up B down Hold B: notes" : "2x M5 menu  M5 up  B down");
   } else {
     const WifiConnection connection = wifiSnapshot();
     const uint16_t accent = recording ? UI_RED : UI_BLUE;
@@ -612,7 +654,9 @@ void draw() {
     } else if (bluetoothMode) {
       ui.setTextSize(1); ui.setTextColor(MUTED);
       ui.setCursor(10, 50); ui.print(bluetoothName);
-      ui.setCursor(10, 68); ui.print("Audio from stick / AI on phone");
+      selectBodyFont(); ui.setCursor(10, 68);
+      ui.print(fitLabel(activeChatTitle.isEmpty() ? String("Quick request / no context") : String("Chat: ") + activeChatTitle, 218));
+      ui.setFont(&fonts::Font0);
       ui.setCursor(10, 86); ui.print(bt.authenticated ? "Local Bluetooth link connected" : "Enable link in HelperMic app");
       ui.setCursor(10, 101);
       if (bt.error) ui.printf("BT 0x%04X %s", unsigned(bt.error), bt.errorStep);
@@ -1029,6 +1073,8 @@ void scanWifiMenu() {
 }
 void openWifiMenu() {
   if (recording) return;
+  mainMenu = chatsMenu = chatsLoading = false; menuError = ""; phoneChats.clear();
+  notesMenu = notesViewing = notesLoading = pendingNotesMenu = false; lastShortM5 = 0;
   wifiMenu = true; busy = false; resultPage = false; pendingWifiMenu = false;
   aHeld = bHeld = false; pendingRecording = false; phoneOnline = phoneReady = false;
   bluetooth.end(); bluetoothMode = false; bluetoothSetup = false; configuring = false;
@@ -1178,12 +1224,16 @@ bool bluetoothHexId(const String &id) {
 }
 bool bluetoothRoute(const String &path, const char *method, const String &contentType, size_t count) {
   if (!strcmp(method, "GET") && count == 0 && contentType.isEmpty())
-    return path == "/v1/health" || path == "/v1/inbox" || path == "/v1/notes" ||
+    return path == "/v1/health" || path == "/v1/inbox" || path == "/v1/notes" || path == "/v1/chats" ||
         (path.startsWith("/v1/notes/") && bluetoothHexId(path.substring(10))) ||
         (path.startsWith("/v1/jobs/") && bluetoothHexId(path.substring(9)));
   if (strcmp(method, "POST")) return false;
   if (path == "/v1/jobs") return contentType == "audio/wav" && count >= 44 && count <= helpermicbt::RequestBodyMax;
-  return count == 0 && contentType.isEmpty() && path.startsWith("/v1/inbox/") && path.endsWith("/ack") &&
+  if (count != 0 || !contentType.isEmpty()) return false;
+  if (path == "/v1/chats/new" || path == "/v1/chats/resume" || path == "/v1/chats/quick") return true;
+  if (path.startsWith("/v1/chats/") && path.endsWith("/select") &&
+      path.length() == 49 && bluetoothHexId(path.substring(10,42))) return true;
+  return path.startsWith("/v1/inbox/") && path.endsWith("/ack") &&
       path.length() == 46 && bluetoothHexId(path.substring(10, 42));
 }
 bool bluetoothHandshake(uint32_t generation, const String &savedToken, String &detail);
@@ -1414,6 +1464,42 @@ void performPhoneRecording() {
   }
   finishWorker(false, cancelWorker.load() ? "CANCELLED" : "TIMEOUT", cancelWorker.load() ? "Cancelled on stick. Check history in the app." : "Phone processing exceeded 5 minutes. Check the app.");
 }
+void performChatsList() {
+  String response, detail; int status = 0;
+  if (!requestHttp(phoneBase() + "/v1/chats", phoneToken, "GET", "", nullptr, 0, response, detail, status, 7000)) {
+    finishWorker(false, "CHATS", detail); return;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, response) || !doc["chats"].is<JsonArray>() || doc["chats"].as<JsonArray>().size() > 50) {
+    finishWorker(false, "CHATS", "Invalid chats list. Update Android to 0.6.0."); return;
+  }
+  for (JsonObjectConst item : doc["chats"].as<JsonArrayConst>()) {
+    const String id = item["id"] | "", name = item["title"] | "";
+    if (!bluetoothHexId(id) || name.isEmpty() || name.length() > 96 || !item["count"].is<unsigned>() || item["count"].as<unsigned>() > 200) {
+      finishWorker(false, "CHATS", "Malformed chat entry"); return;
+    }
+  }
+  finishWorker(true, "CHATS", response);
+}
+void performChatAction(const String &action) {
+  String path = "/v1/chats/";
+  if (action == "new" || action == "resume" || action == "quick") path += action;
+  else if (bluetoothHexId(action)) path += action + "/select";
+  else { finishWorker(false, "CHAT", "Invalid chat ID"); return; }
+  String response, detail; int status = 0;
+  // Never replay a mutating POST: a lost response may have created a chat.
+  if (!requestHttp(phoneBase() + path, phoneToken, "POST", "", nullptr, 0, response, detail, status, 7000)) {
+    finishWorker(false, "CHAT", detail); return;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, response) ||
+      (action == "quick" ? !(doc["quick"] | false) :
+       (!bluetoothHexId(String(doc["id"] | "")) || !doc["title"].is<const char*>() ||
+        !doc["question"].is<const char*>() || !doc["answer"].is<const char*>()))) {
+    finishWorker(false, "CHAT", "Invalid phone response. Update both devices."); return;
+  }
+  finishWorker(true, "CHAT", response);
+}
 void performNotesList() {
   String response, detail; int status = 0;
   if (!requestHttp(phoneBase() + "/v1/notes", phoneToken, "GET", "",
@@ -1543,9 +1629,11 @@ void workerTask(void *) {
       bool ok = requestHttp(phoneBase() + "/v1/health", phoneToken, "GET", "", nullptr, 0, response, detail, status, 3000);
       JsonDocument doc;
       if (ok) ok = !deserializeJson(doc, response) && doc["protocol"].as<int>() == 1;
-      finishWorker(ok, "", "", ok && (doc["ready"] | false));
+      finishWorker(ok, "", ok ? String(doc["chatTitle"] | "") : String(""), ok && (doc["ready"] | false));
     } else if (kind == JobKind::NotesList) performNotesList();
     else if (kind == JobKind::NoteDetail) performNoteDetail(id);
+    else if (kind == JobKind::ChatsList) performChatsList();
+    else if (kind == JobKind::ChatAction) performChatAction(id);
     else if (kind == JobKind::Inbox) performInbox();
     else if (kind == JobKind::Acknowledge) performAcknowledgement(id);
     else if (companionMode) performPhoneRecording();
@@ -1573,7 +1661,7 @@ void openNotesMenu(bool refresh = true) {
     showResult("NOTES OFFLINE", "Enable the HelperMic Bluetooth link on your phone.");
     return;
   }
-  notesMenu = true; notesViewing = false; resultPage = false; busy = false;
+  notesMenu = true; mainMenu = chatsMenu = false; busy = false;
   lastShortM5 = 0;
   if (refresh) {
     selectedNote = 0; notesLoading = true; phoneNotes.clear();
@@ -1590,6 +1678,52 @@ void openSelectedNote() {
   startWorker(JobKind::NoteDetail, id);
 }
 
+void openMainMenu() {
+  if (recording || busy || configuring || wifiMenu) return;
+  mainMenu = true; chatsMenu = notesMenu = false; chatsLoading = notesLoading = false;
+  selectedMenu = 0; menuError = ""; lastShortM5 = 0; aHeld = bHeld = false;
+  phoneChats.clear();
+  draw();
+}
+void closeMainMenu() {
+  mainMenu = chatsMenu = notesMenu = false; chatsLoading = notesLoading = pendingNotesMenu = false;
+  lastShortM5 = 0; aHeld = bHeld = false; menuError = ""; phoneChats.clear();
+  draw();
+}
+bool canOpenPhoneMenu() {
+  if (!companionMode || !phoneLinkReady() || (!bluetoothMode && !pairedWithPhone)) {
+    menuError = "Connect HelperMic phone"; draw(); return false;
+  }
+  if (workerActive()) { menuError = "Link busy - press M5 again"; draw(); return false; }
+  return true;
+}
+void openChatsMenu() {
+  if (!canOpenPhoneMenu()) return;
+  mainMenu = false; chatsMenu = true; chatsLoading = true; menuError = "";
+  selectedChat = 0; phoneChats.clear();
+  startWorker(JobKind::ChatsList); draw();
+}
+void chooseChatAction(const String &action) {
+  if (!canOpenPhoneMenu()) return;
+  mainMenu = chatsMenu = notesMenu = notesViewing = false;
+  chatsLoading = notesLoading = pendingNotesMenu = false; menuError = "";
+  phoneChats.clear(); lastShortM5 = 0;
+  working("PHONE CHAT", "Reading chat from phone...");
+  startWorker(JobKind::ChatAction, action);
+}
+void chooseMainMenuItem() {
+  menuError = "";
+  switch (selectedMenu) {
+    case 0: chooseChatAction("resume"); break;
+    case 1: chooseChatAction("new"); break;
+    case 2: openChatsMenu(); break;
+    case 3: chooseChatAction("quick"); break;
+    case 4: if (canOpenPhoneMenu()) openNotesMenu(true); break;
+    case 5: if (workerActive()) { menuError = "Link busy - press M5 again"; draw(); }
+            else openWifiMenu(); break;
+    default: closeMainMenu(); break;
+  }
+}
 void serviceWorker() {
   bool finished, success, ready; JobKind kind; JobStage stage; String result, heading, id;
   xSemaphoreTake(workerMutex, portMAX_DELAY);
@@ -1657,6 +1791,43 @@ void serviceWorker() {
     return;
   }
   if (kind == JobKind::Recording) { showResult(heading, result); return; }
+  if (kind == JobKind::ChatsList) {
+    chatsLoading = false;
+    if (!chatsMenu) return;
+    if (!success) { menuError = "Cannot load. Hold B to retry"; draw(); return; }
+    JsonDocument doc;
+    if (deserializeJson(doc, result) || !doc["chats"].is<JsonArray>()) {
+      menuError = "Invalid chat list"; draw(); return;
+    }
+    phoneChats.clear();
+    for (JsonObjectConst item : doc["chats"].as<JsonArrayConst>()) {
+      phoneChats.push_back({String(item["id"] | ""), String(item["title"] | ""), item["count"] | 0u});
+    }
+    selectedChat = 0;
+    const String active = doc["active"] | "";
+    for (size_t i = 0; i < phoneChats.size(); ++i)
+      if (phoneChats[i].id == active) { selectedChat = i; break; }
+    menuError = ""; draw(); return;
+  }
+  if (kind == JobKind::ChatAction) {
+    busy = false;
+    if (!success) { showResult("CHAT ERROR", result); return; }
+    JsonDocument doc;
+    if (deserializeJson(doc, result)) { showResult("CHAT ERROR", "Invalid phone response"); return; }
+    if (doc["quick"] | false) {
+      activeChatTitle = ""; showResult("QUICK REQUEST", "No context. Hold M5 to record.");
+      return;
+    }
+    activeChatTitle = String(doc["title"] | "Chat");
+    String q = doc["question"] | "", a = doc["answer"] | "";
+    String body = "# " + activeChatTitle;
+    if (q.length()) body += "\n\n" + q;
+    if (a.length()) body += "\n\n" + a;
+    else body += "\n\nHold M5 to record a message.";
+    if (doc["truncated"] | false) body += "\n\n[Full answer on phone]";
+    showResult("CHAT", body);
+    return;
+  }
   if (kind == JobKind::NotesList) {
     if (!notesMenu) { notesLoading = false; return; }
     notesLoading = false;
@@ -1673,7 +1844,7 @@ void serviceWorker() {
       phoneNotes.push_back({String(item["id"] | ""), String(item["title"] | "")});
     }
     if (!phoneNotes.empty() && selectedNote >= phoneNotes.size()) selectedNote = 0;
-    notesMenu = true; notesViewing = false; resultPage = false; busy = false; draw(); return;
+    notesMenu = true; busy = false; draw(); return;
   }
   if (kind == JobKind::NoteDetail) {
     busy = false;
@@ -1691,7 +1862,7 @@ void serviceWorker() {
       pairedWithPhone = true; pairPin = ""; lastHealth = millis() - HEALTH_INTERVAL_MS;
     }
   }
-  if (kind == JobKind::Health) { phoneOnline = success; phoneReady = ready; }
+  if (kind == JobKind::Health) { phoneOnline = success; phoneReady = ready; if (success) activeChatTitle = result; }
   if (pendingNotesMenu && !pendingSetup && !pendingWifiMenu && !recording) {
     pendingNotesMenu = false;
     openNotesMenu(true);
@@ -1706,7 +1877,7 @@ void serviceWorker() {
   else if (!recording && !resultPage) draw();
 }
 void serviceInboxDisplay() {
-  if (pendingInboxId.isEmpty() || recording || busy || pendingSetup || configuring || notesMenu || notesViewing) return;
+  if (pendingInboxId.isEmpty() || recording || busy || pendingSetup || configuring || mainMenu || chatsMenu || notesMenu || notesViewing) return;
   lastInboxId = pendingInboxId; pendingAck = pendingInboxId; pendingInboxId = "";
   showResult(pendingInboxTitle, pendingInboxText);
   pendingInboxTitle = ""; pendingInboxText = "";
@@ -1744,6 +1915,7 @@ void sendRecording() {
   else startWorker(JobKind::Recording);
 }
 void beginRecording() {
+  mainMenu = chatsMenu = chatsLoading = false; phoneChats.clear(); menuError = "";
   notesMenu = false; notesViewing = false; notesLoading = false; pendingNotesMenu = false;
   lastShortM5 = 0;
   if (busy || pendingSetup) return;
@@ -1818,6 +1990,7 @@ void loop() {
       bluetooth.disconnect(connection.generation); connection = bluetooth.snapshot();
     }
     if (connection.authenticated != wasConnected) {
+      activeChatTitle = "";
       wasConnected = connection.authenticated; phoneOnline = phoneReady = false;
       lastHealth = millis() - HEALTH_INTERVAL_MS;
       if (!recording && !busy) draw();
@@ -1845,11 +2018,35 @@ void loop() {
   }
   serviceInboxDisplay();
   if (configuring) return;
+  if (mainMenu || chatsMenu) {
+    if (M5.BtnB.wasPressed()) { bStart = millis(); bHeld = true; }
+    if (bHeld && M5.BtnB.isPressed() && millis() - bStart >= 950) {
+      bHeld = false;
+      if (chatsMenu) openMainMenu(); else closeMainMenu();
+      return;
+    }
+    if (M5.BtnB.wasReleased() && bHeld) {
+      bHeld = false; menuError = "";
+      if (mainMenu) selectedMenu = (selectedMenu + 1) % MENU_COUNT;
+      else if (!chatsLoading && !phoneChats.empty()) selectedChat = (selectedChat + 1) % phoneChats.size();
+      draw();
+    }
+    if (M5.BtnA.wasReleased()) {
+      if (mainMenu) chooseMainMenuItem();
+      else if (!chatsLoading && selectedChat < phoneChats.size()) {
+        // Copy before chooseChatAction clears the temporary list.
+        String id = phoneChats[selectedChat].id; chooseChatAction(id);
+      }
+      return;
+    }
+    if (millis() - lastDraw >= 1000) draw();
+    delay(5); return;
+  }
   if (notesMenu) {
     if (M5.BtnB.wasPressed()) { bStart = millis(); bHeld = true; }
     if (bHeld && M5.BtnB.isPressed() && millis() - bStart >= 950) {
       bHeld = false; notesMenu = false; notesLoading = false; pendingNotesMenu = false;
-      resultPage = false; busy = false; draw(); return;
+      openMainMenu(); return;
     }
     if (M5.BtnB.wasReleased() && bHeld) {
       bHeld = false;
@@ -1895,12 +2092,18 @@ void loop() {
   if (M5.BtnA.wasReleased() && aHeld) {
     aHeld = false;
     const uint32_t now = millis();
-    if (lastShortM5 && now - lastShortM5 <= DOUBLE_CLICK_MS && companionMode) {
+    if (lastShortM5 && now - lastShortM5 <= DOUBLE_CLICK_MS) {
       lastShortM5 = 0;
-      openNotesMenu(true);
+      openMainMenu();
       return;
     }
+    if (lastShortM5 && resultPage && topLine) { --topLine; draw(); }
     lastShortM5 = now;
+  }
+  // Delay a single scroll until we know this was not the first tap of a
+  // double-click. Opening the menu no longer moves the displayed answer.
+  if (lastShortM5 && !aHeld && millis() - lastShortM5 > DOUBLE_CLICK_MS) {
+    lastShortM5 = 0;
     if (resultPage && topLine) { --topLine; draw(); }
   }
   if (M5.BtnB.wasReleased() && bHeld) { bHeld = false; if (resultPage && visibleResultEnd < lines.size()) { ++topLine; draw(); } }

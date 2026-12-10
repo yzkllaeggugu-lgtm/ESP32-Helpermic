@@ -54,12 +54,13 @@ internal class BluetoothPhoneSession(private val token: String, private val expe
         val path = BluetoothFrameCodec.string(header, "path")
         val contentType = BluetoothFrameCodec.string(header, "content_type")
         val getAllowed = path == "/v1/health" || path == "/v1/inbox" || path == "/v1/notes" ||
-            NOTE_PATH.matches(path) || JOB_PATH.matches(path)
+            path == "/v1/chats" || NOTE_PATH.matches(path) || JOB_PATH.matches(path)
         val ackAllowed = ACK_PATH.matches(path)
+        val chatAction = path in listOf("/v1/chats/new", "/v1/chats/resume", "/v1/chats/quick") || CHAT_SELECT_PATH.matches(path)
         when {
             method == "GET" && getAllowed -> if (length != 0 || contentType.isNotEmpty()) fail("GET Bluetooth-запрос должен быть пустым")
             method == "POST" && path == "/v1/jobs" -> if (contentType != "audio/wav") fail("Ожидается WAV со стика")
-            method == "POST" && ackAllowed -> if (length != 0 || contentType.isNotEmpty()) fail("Подтверждение должно быть пустым")
+            method == "POST" && (ackAllowed || chatAction) -> if (length != 0 || contentType.isNotEmpty()) fail("Подтверждение должно быть пустым")
             else -> fail("Неизвестный маршрут Bluetooth-запроса")
         }
     }
@@ -85,6 +86,7 @@ internal class BluetoothPhoneSession(private val token: String, private val expe
         val MAC = Regex("(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
         val JOB_PATH = Regex("/v1/jobs/[0-9a-f]{32}")
         val NOTE_PATH = Regex("/v1/notes/[0-9a-f]{32}")
+        val CHAT_SELECT_PATH = Regex("/v1/chats/[0-9a-f]{32}/select")
         val ACK_PATH = Regex("/v1/inbox/[0-9a-f]{32}/ack")
     }
 }
