@@ -5,7 +5,8 @@ using namespace stickmath;
 static int measure(const std::string&s,int n){int count=0;for(unsigned char c:s)if((c&0xc0)!=0x80)++count;return count*n/2;}
 int main(){
     auto plain=layout("ab",measure),frac=layout(R"(\frac{a}{b})",measure);
-    assert(frac.ok&&frac.above>plain.above&&frac.below>plain.below&&frac.ops.back().line);
+    assert(frac.ok&&frac.above+frac.below>plain.above+plain.below&&frac.below>plain.below&&frac.ops.back().line);
+    for(const auto&op:frac.ops)if(!op.line)assert(op.size==16);
     auto nested=layout(R"(\frac{1}{\frac{2}{3}})",measure);assert(nested.ok&&nested.below>frac.below);
     auto power=layout("x^{12}_3",measure);assert(power.ok&&power.above>plain.above&&power.below>plain.below);
     auto root=layout(R"(\sqrt[3]{x^2})",measure);assert(root.ok&&root.above>plain.above);
@@ -25,5 +26,15 @@ int main(){
     assert(!fit(R"(\frac{1}{)",measure,208,72).ok);
     auto unknown=layout(R"(\notACommand)",measure);assert(unknown.ok&&unknown.ops[0].text=="\\notACommand");
     std::string deep(40,'{');deep+="x";deep+=std::string(40,'}');assert(!layout(deep,measure).ok);
+    // Real-world regression: sine rule with three fractions and 2R.
+    auto sine=wrap(R"(\frac{a}{\sin\alpha}=\frac{b}{\sin\beta}=\frac{c}{\sin\gamma}=2R)",measure,208,72);
+    assert(!sine.empty());
+    for(const auto&row:sine){
+        assert(row.math);
+        auto box=fit(row.source,measure,208,72);assert(fits(box,208,72));
+        for(const auto&op:box.ops)if(!op.line)assert(op.size==12||op.size==16||op.size==24);
+    }
+    for(const auto&op:nested.ops)if(!op.line)assert(op.size>=MIN_GLYPH_SIZE);
+    auto large=layout("x^2",measure);assert(large.ops.front().size==24);
     std::cout<<"Math layout tests passed\n";
 }

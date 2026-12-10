@@ -1,4 +1,8 @@
-# HelperMic 0.5.6
+# HelperMic 0.5.7
+
+## Firmware 0.5.7 — readable formulas
+
+Math now uses 24-pixel main glyphs, bold native 16-pixel fraction glyphs, and a 12-pixel minimum, without fractional bitmap downscaling. Formula rows are centered in high-contrast white on black, with two-pixel vector strokes. Long expressions wrap rather than shrink below the minimum. The previous firmware's math parser, authenticated transport, microphone recording, and notes protocol are unchanged. Physical LCD validation remains required.
 
 ## Firmware 0.5.6 — native 2-D math
 

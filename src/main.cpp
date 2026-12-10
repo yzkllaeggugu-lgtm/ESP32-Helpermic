@@ -252,7 +252,7 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.5.6";
+constexpr char VERSION[] = "0.5.7";
 // Requested fixed phone-hotspot password. Public in repo and firmware.
 constexpr char HOTSPOT_PASSWORD[] = "987456654123";
 // Buffer two blocks ahead: the previous 320-sample capture loop emptied
@@ -434,21 +434,41 @@ void footer(const char *label) {
   ui.setFont(&fonts::Font0); ui.setTextSize(1); ui.setTextColor(MUTED);
   ui.setCursor(10, 119); ui.print(label);
 }
-int measureMath(const std::string& text,int size) {
+// Native pixel sizes: the small math font must not be scaled below 1x.
+// 16 px uses a bold efont face; 24 px doubles the existing 12 px face.
+void selectMathFont(int size) {
+  if(size==16) {
+    ui.setFont(&fonts::efontCN_16_b);
+    ui.setTextSize(1);
+  } else {
+    ui.setFont(&fonts::efontCN_12);
+    ui.setTextSize(size>=24?2:1);
+  }
+}
+void selectBodyFont() {
   ui.setFont(&fonts::efontCN_12);
-  ui.setTextSize(size/12.0f,size/12.0f);
+  ui.setTextSize(1);
+}
+int measureMath(const std::string& text,int size) {
+  selectMathFont(size);
   return ui.textWidth(text.c_str());
 }
 void paintMath(const stickmath::Box& box,int x,int baseline,uint16_t color) {
   ui.setTextColor(color);
   for(const auto& op:box.ops) {
-    if(op.line) ui.drawLine(x+op.x,baseline+op.y,x+op.x2,baseline+op.y2,color);
-    else {
-      ui.setTextSize(op.size/12.0f,op.size/12.0f);
-      ui.setCursor(x+op.x,baseline+op.y); ui.print(op.text.c_str());
+    if(op.line) {
+      ui.drawLine(x+op.x,baseline+op.y,x+op.x2,baseline+op.y2,color);
+      // One additional pixel makes fraction rules and arrow heads legible.
+      const bool vertical=std::abs(op.y2-op.y)>std::abs(op.x2-op.x);
+      const int dx=vertical?1:0,dy=vertical?0:1;
+      ui.drawLine(x+op.x+dx,baseline+op.y+dy,x+op.x2+dx,baseline+op.y2+dy,color);
+    } else {
+      selectMathFont(op.size);
+      ui.setCursor(x+op.x,baseline+op.y);
+      ui.print(op.text.c_str());
     }
   }
-  ui.setTextSize(1);
+  selectBodyFont();
 }
 void draw() {
   if (!uiReady) return;
@@ -552,11 +572,12 @@ void draw() {
       if (formula) math = stickmath::fit(lines[i].c_str(),measureMath,208,72);
       const int h = formula && math.ok ? std::max(14,math.above+math.below+4) : 14;
       if (y+h>116) break;
-      if (style == 2 || formula) ui.fillRoundRect(7,y-1,226,h,3,style==2?0x2104:0x10A3);
-      const uint16_t color=style==1?UI_BLUE:style==2||formula?UI_GREEN:style==3?MUTED:TFT_WHITE;
-      if (formula && math.ok) paintMath(math,12,y+2+math.above,color);
+      if (formula) ui.fillRoundRect(7,y-1,226,h,3,TFT_BLACK);
+      else if (style==2) ui.fillRoundRect(7,y-1,226,h,3,0x2104);
+      const uint16_t color=formula?TFT_WHITE:style==1?UI_BLUE:style==2?UI_GREEN:style==3?MUTED:TFT_WHITE;
+      if (formula && math.ok) paintMath(math,(240-math.w)/2,y+2+math.above,color);
       else {
-        ui.setTextSize(1); ui.setTextColor(color);
+        selectBodyFont(); ui.setTextColor(color);
         ui.setCursor(style==2||formula?12:10,y);ui.print(lines[i]);
       }
       y+=h;visibleResultEnd=i+1;
@@ -695,7 +716,7 @@ void showResult(const String &name, const String &text) {
   raw.replace("\r\n", "\n");
   stickmath::Splitter splitter;
   auto addPlain = [&](String segment) {
-    ui.setTextSize(1);
+    selectBodyFont();
     uint8_t style = 0;
     segment = compactMarkdownLine(segment,style,codeFence);
     addWrapped(segment,style);
@@ -704,9 +725,9 @@ void showResult(const String &name, const String &text) {
     for(const auto& row:stickmath::wrap(source,measureMath,208,72)) {
       if(lines.size()>=500)break;
       if(row.math) {lines.push_back(String(row.source.c_str()));lineStyles.push_back(4);}
-      else {ui.setTextSize(1);addWrapped(String(row.source.c_str()),2);}
+      else {selectBodyFont();addWrapped(String(row.source.c_str()),2);}
     }
-    ui.setTextSize(1);
+    selectBodyFont();
   };
   for (size_t from = 0; from < raw.length() && lines.size() < 500;) {
     int end = raw.indexOf('\n', from);

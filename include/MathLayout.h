@@ -12,15 +12,18 @@ struct Box {int w=0,above=0,below=0;bool ok=true;std::vector<Op> ops;};
 inline bool starts(const std::string&s,size_t p,const char*t){return p<=s.size()&&s.compare(p,std::char_traits<char>::length(t),t)==0;}
 inline bool letter(char c){return(c>='a'&&c<='z')||(c>='A'&&c<='Z');}
 inline bool digit(char c){return c>='0'&&c<='9';}
-inline int small(int n){return std::max(7,n*3/4);}
+// Only use real bitmap font sizes, never fractional downscaling.
+constexpr int DISPLAY_SIZE=24, MIN_GLYPH_SIZE=12;
+inline int small(int n){return n>=24?16:12;}
+inline int fractionSize(int n){return n>=16?16:12;}
 inline void stroke(Box& b,int x,int y,int x2,int y2){if(b.ops.size()>=256){b.ok=false;return;}b.ops.push_back({true,x,y,x2,y2,0,{}});}
 inline void put(Box& b,const Box&a,int x,int y){
     b.w=std::max(b.w,x+a.w);b.above=std::max(b.above,a.above-y);b.below=std::max(b.below,a.below+y);
     if(!a.ok||b.ops.size()+a.ops.size()>256){b.ok=false;return;}
     for(auto op:a.ops){op.x+=x;op.y+=y;if(op.line){op.x2+=x;op.y2+=y;}b.ops.push_back(std::move(op));}
 }
-inline Box glyph(const std::string&t,int n,Measure m){Box b;if(t.empty())return b;b.w=std::max(1,m(t,n));b.above=n-2;b.below=2;b.ops.push_back({false,0,-b.above,0,0,n,t});return b;}
-inline Box fraction(const Box&a,const Box&b){Box r;r.w=std::max(a.w,b.w)+4;put(r,a,(r.w-a.w)/2,-4-a.below);put(r,b,(r.w-b.w)/2,b.above);stroke(r,0,-2,r.w-1,-2);return r;}
+inline Box glyph(const std::string&t,int n,Measure m){Box b;if(t.empty())return b;b.w=std::max(1,m(t,n))+1;b.above=n-2;b.below=2;b.ops.push_back({false,0,-b.above,0,0,n,t});return b;}
+inline Box fraction(const Box&a,const Box&b){Box r;r.w=std::max(a.w,b.w)+6;put(r,a,(r.w-a.w)/2,-5-a.below);put(r,b,(r.w-b.w)/2,2+b.above);stroke(r,0,-2,r.w-1,-2);return r;}
 inline Box scripts(const Box&b,const Box&sup,const Box&sub){Box r=b;if(sup.w)put(r,sup,b.w+1,-std::max(4,b.above-2)-sup.below);if(sub.w)put(r,sub,b.w+1,b.below+sub.above/2);if(!sup.ok||!sub.ok)r.ok=false;return r;}
 inline Box radical(const Box&body,const Box&index,int n){Box r;int lead=std::max(n/2+3,index.w+3),top=-body.above-2,bottom=std::max(1,body.below-1);put(r,body,lead+1,0);if(index.w)put(r,index,0,top+index.above-2);r.above=std::max(r.above,-top);r.w=std::max(r.w,lead+body.w+2);stroke(r,0,-1,2,-1);stroke(r,2,-1,4,bottom);stroke(r,4,bottom,lead,top);stroke(r,lead,top,r.w-1,top);if(!index.ok)r.ok=false;return r;}
 inline Box arrow(int kind,int n,const Box&over=Box(),const Box&under=Box(),bool wide=false){
@@ -71,7 +74,7 @@ class Parser{
     }
     Box optional(int n,int depth){spaces();if(pos>=s.size()||s[pos]!='[')return {}; ++pos;Box b=sequence(n,depth+1,']');if(pos<s.size()&&s[pos]==']')++pos;else b.ok=false;return b;}
     Box command(const std::string&k,int n,int d){
-        if(k=="frac"||k=="dfrac"||k=="tfrac"||k=="cfrac"){Box a=argument(small(n),d),b=argument(small(n),d);return fraction(a,b);}
+        if(k=="frac"||k=="dfrac"||k=="tfrac"||k=="cfrac"){Box a=argument(fractionSize(n),d),b=argument(fractionSize(n),d);return fraction(a,b);}
         if(k=="sqrt"){Box idx=optional(small(n),d),b=argument(n,d);return radical(b,idx,n);}
         if(k=="text"||k=="mathrm"||k=="mathbf"||k=="mathit"||k=="mathsf"||k=="mathtt"||k=="operatorname"||k=="mbox"||k=="mathbb"||k=="mathcal"||k=="boldsymbol")return argument(n,d);
         if(k=="left"||k=="right"||k=="middle"||k=="big"||k=="Big"||k=="bigl"||k=="bigr"||k=="Bigl"||k=="Bigr"){spaces();if(pos<s.size()&&s[pos]=='.'){++pos;return {};}return argument(n,d);}
@@ -92,7 +95,7 @@ class Parser{
         if(k=="uparrow"||k=="downarrow")return arrow(k=="uparrow"?5:6,n);
         if(k=="angle"||k=="measuredangle"||k=="perp"||k=="parallel"||k=="circ"||k=="degree"||k=="triangle"){
             Box b;b.w=n-1;b.above=n-2;b.below=2;int h=n-3,w=b.w-1;
-            if(k=="circ"||k=="degree"){b.w=5;b.above=5;b.below=0;stroke(b,1,-5,3,-5);stroke(b,0,-4,0,-2);stroke(b,4,-4,4,-2);stroke(b,1,-1,3,-1);}
+            if(k=="circ"||k=="degree"){int r=std::max(5,n/2);b.w=r+1;b.above=r;b.below=1;stroke(b,2,-r,r-2,-r);stroke(b,0,-r+2,0,-2);stroke(b,r,-r+2,r,-2);stroke(b,2,0,r-2,0);stroke(b,0,-r+2,2,-r);stroke(b,r-2,-r,r,-r+2);stroke(b,0,-2,2,0);stroke(b,r,-2,r-2,0);}
             else if(k=="perp"){stroke(b,0,0,w,0);stroke(b,w/2,-h,w/2,0);}
             else if(k=="parallel"){stroke(b,2,-h,2,1);stroke(b,w-2,-h,w-2,1);}
             else if(k=="triangle"){stroke(b,0,0,w,0);stroke(b,0,0,w/2,-h);stroke(b,w/2,-h,w,0);}
@@ -144,15 +147,15 @@ public:
         while(pos<s.size()&&(!stop||s[pos]!=stop)){size_t old=pos;Box b=next(n,d);put(r,b,r.w,0);if(pos<=old||!r.ok){r.ok=false;break;}}return r;
     }
 };
-inline Box layout(const std::string&s,Measure m,int n=12){Parser p(s,m);return p.sequence(n);}
+inline Box layout(const std::string&s,Measure m,int n=DISPLAY_SIZE){Parser p(s,m);return p.sequence(n);}
 inline bool fits(const Box&b,int w,int h){return b.ok&&b.w<=w&&b.above+b.below+4<=h;}
-inline Box fit(const std::string&s,Measure m,int w,int h){Box b;for(int n:{12,10,8,7}){b=layout(s,m,n);if(fits(b,w,h))return b;}b.ok=false;return b;}
+inline Box fit(const std::string&s,Measure m,int w,int h){Box b;for(int n:{DISPLAY_SIZE,16,MIN_GLYPH_SIZE}){b=layout(s,m,n);if(fits(b,w,h))return b;}b.ok=false;return b;}
 struct Row{std::string source;bool math;};
 inline std::vector<Row> wrap(const std::string&input,Measure m,int width,int height){
     std::string s=expandChem(input);std::vector<Row> rows;Parser p(s,m);size_t start=0;int w=0,a=0,b=0;
     auto commit=[&](size_t end){if(end>start)rows.push_back({s.substr(start,end-start),true});start=end;w=a=b=0;};
     while(p.pos<s.size()&&rows.size()<499){
-        size_t old=p.pos;Box box=p.next(12);
+        size_t old=p.pos;Box box=p.next(DISPLAY_SIZE);
         if(p.pos<=old){rows.push_back({s.substr(old),false});return rows;}
         if(w+box.w>width||std::max(a,box.above)+std::max(b,box.below)+4>height||!box.ok)commit(old);
         if(!fits(box,width,height)){auto atom=s.substr(old,p.pos-old);rows.push_back({atom,fits(fit(atom,m,width,height),width,height)});start=p.pos;w=a=b=0;}
