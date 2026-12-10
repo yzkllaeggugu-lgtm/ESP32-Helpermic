@@ -48,5 +48,17 @@ int main(){
     auto unicode=layout("x³",measure);assert(unicode.ops.back().size==12);
     auto compact=fit(R"(\frac{a}{b})",measure,218,72);
     assert(compact.ok&&compact.above+compact.below+4<=40);
+    // Real display regression: a split Cyrillic area unit and punctuation.
+    auto area=displaySpans(s.line(R"(\(22,8-1,08=21,72\) м\(^2\).)"));
+    assert(area.size()==1&&area[0].math&&area[0].text.find("\\text{м}^2.")!=std::string::npos);
+    auto areaRows=wrap(area[0].text,measure,218,72);
+    for(const auto& row:areaRows){assert(row.source!="^2"&&row.source!=".");assert(row.math);}
+    auto unit=displaySpans(s.line(R"(\(21,72\) см^2.)"));
+    assert(unit.size()==1&&unit[0].text.find("\\text{см}^2.")!=std::string::npos);
+    auto alone=displaySpans(s.line("м^2"));
+    assert(alone.size()==1&&alone[0].math);
+    auto b=fit(alone[0].text,measure,218,72);assert(b.ok&&b.ops.back().size==12);
+    auto prose=displaySpans(s.line(R"(Ответ: \(21,72\) м\(^{2}\).)"));
+    assert(prose.size()==2&&!prose[0].math&&prose[1].math);
     std::cout<<"Math layout tests passed\n";
 }

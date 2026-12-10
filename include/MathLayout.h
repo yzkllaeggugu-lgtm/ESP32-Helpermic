@@ -209,7 +209,7 @@ inline bool bareMath(const std::string&s){
     if(s.find(char(96))!=std::string::npos)return false;
     static const char* tags[]={"\\frac","\\dfrac","\\tfrac","\\sqrt","\\angle","\\ce{","\\mathrm","\\rightarrow","\\leftarrow","\\rightleftharpoons","\\xrightarrow","\\overset","\\sum","\\int","\\alpha","\\beta","\\pi","\\times","\\cdot","\\le","\\ge","\\neq","\\circ","\\sin","\\cos","\\tan","\\log","\\ln","\\vec","\\perp","\\parallel","→","⇌","↑","↓","∠","²","³","₂","₃","->","<=>","\\uparrow","\\downarrow"};
     for(auto t:tags)if(s.find(t)!=std::string::npos)return true;
-    for(size_t i=1;i+1<s.size();++i)if((s[i]=='^'||s[i]=='_')&&(letter(s[i-1])||digit(s[i-1])||s[i-1]==')'||s[i-1]=='}')&&(digit(s[i+1])||s[i+1]=='{'||(s[i]=='_'&&letter(s[i+1]))))return true;
+    for(size_t i=1;i+1<s.size();++i)if((s[i]=='^'||s[i]=='_')&&(letter(s[i-1])||digit(s[i-1])||(static_cast<unsigned char>(s[i-1])&0xc0)==0x80||s[i-1]==')'||s[i-1]=='}')&&(digit(s[i+1])||s[i+1]=='{'||(s[i]=='_'&&letter(s[i+1]))))return true;
     return false;
 }
 inline bool escaped(const std::string&s,size_t p){size_t n=0;while(p&&s[--p]=='\\')++n;return n%2!=0;}
@@ -244,4 +244,66 @@ public:
     }
     std::string finish(){auto r=opening+buffer;closing.clear();opening.clear();buffer.clear();return r;}
 };
+// Inline units and punctuation next to a math span belong to the same
+// display row. In particular, "м\(^2\)" must not produce separate rows
+// containing "м", "^2", and ".". Keep multi-character units atomic.
+inline std::string trimmed(const std::string&s){
+    size_t a=s.find_first_not_of(" \t\r\n");
+    if(a==std::string::npos)return "";
+    return s.substr(a,s.find_last_not_of(" \t\r\n")-a+1);
+}
+inline bool punctuationOnly(const std::string&s){
+    return !s.empty()&&s.find_first_not_of(".,;:!?")==std::string::npos;
+}
+inline bool scriptOnly(const std::string&s){
+    if(s=="²"||s=="³")return true;
+    if(s.size()<2||s[0]!='^')return false;
+    auto q=s.substr(1);
+    if(q.size()>2&&q.front()=='{'&&q.back()=='}')q=q.substr(1,q.size()-2);
+    return q=="2"||q=="3";
+}
+inline bool unitOnly(const std::string&s,std::string&out){
+    static const char* units[]={"мм","см","дм","км","м","mm","cm","dm","km","m"};
+    for(auto u:units){
+        const size_t n=std::char_traits<char>::length(u);
+        if(!starts(s,0,u))continue;
+        auto tail=trimmed(s.substr(n));std::string punct;
+        while(!tail.empty()&&punctuationOnly(tail.substr(tail.size()-1))){
+            punct=tail.back()+punct;tail.pop_back();
+        }
+        if(!tail.empty()&&!scriptOnly(tail))continue;
+        out=std::string("\\text{")+u+"}"+tail+punct;
+        return true;
+    }
+    return false;
+}
+inline std::vector<Span> displaySpans(const std::vector<Span>&in){
+    std::vector<Span> out;
+    for(size_t i=0;i<in.size();++i){
+        auto t=trimmed(in[i].text);std::string unit;
+        if(t.empty()&&in.size()>1)continue;
+        if(!out.empty()&&out.back().math&&punctuationOnly(t)){out.back().text+=t;continue;}
+        if(!out.empty()&&out.back().math&&in[i].math&&scriptOnly(t)){
+            out.back().text+=t;continue;
+        }
+        if(unitOnly(t,unit)&&(!out.empty()&&out.back().math||
+              (i+1<in.size()&&in[i+1].math&&scriptOnly(trimmed(in[i+1].text))))){
+            if(!out.empty()&&out.back().math)out.back().text+=" "+unit;
+            else out.push_back({unit,true});
+            continue;
+        }
+        // Plain text may precede a split unit, e.g. "Ответ: м" + "^2".
+        if(!in[i].math&&i+1<in.size()&&in[i+1].math&&scriptOnly(trimmed(in[i+1].text))){
+            size_t split=t.find_last_of(" \t");
+            if(split!=std::string::npos&&unitOnly(t.substr(split+1),unit)){
+                out.push_back({t.substr(0,split),false});out.push_back({unit,true});continue;
+            }
+        }
+        // Recognize a standalone Unicode unit with exponent even when the
+        // tokenizer originally treated it as prose after explicit math.
+        if(unitOnly(t,unit)&&bareMath(t))out.push_back({unit,true});
+        else out.push_back(in[i]);
+    }
+    return out;
+}
 } // namespace stickmath

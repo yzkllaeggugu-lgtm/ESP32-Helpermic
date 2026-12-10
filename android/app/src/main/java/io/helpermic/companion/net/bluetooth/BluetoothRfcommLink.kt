@@ -22,7 +22,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.io.EOFException
+import java.io.PushbackInputStream
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -96,14 +99,29 @@ internal class BluetoothRfcommLink(
             }
             onAuthenticated(info)
             onState(true, "Стик подключён по Bluetooth", null)
+            val input = PushbackInputStream(socket.inputStream, 1)
             while (currentCoroutineContext().isActive && !closed.get()) {
-                withTimeout(FRAME_MS) {
+                // Waiting for a NEW request is not a partial frame. Give an
+                // idle stick time to sleep its screen and browse local menus.
+                // Preserve the first byte for the existing length-prefix decoder.
+                val started = withTimeoutOrNull(IDLE_MS) {
                     io(socket) {
-                        val request = BluetoothFrameCodec.read(socket.inputStream, session::validateRequestHeader)
-                        val response = session.handle(request, handler)
-                        BluetoothFrameCodec.write(socket.outputStream, response)
+                        val first = input.read()
+                        if (first < 0) throw EOFException("Стик закрыл Bluetooth-соединение")
+                        input.unread(first)
+                        true
                     }
                 }
+                if (started != true) throw IOException("Нет Bluetooth-запросов 5 минут")
+                val completed = withTimeoutOrNull(FRAME_MS) {
+                    io(socket) {
+                        val request = BluetoothFrameCodec.read(input, session::validateRequestHeader)
+                        val response = session.handle(request, handler)
+                        BluetoothFrameCodec.write(socket.outputStream, response)
+                        true
+                    }
+                }
+                if (completed != true) throw IOException("Истёк тайм-аут передачи Bluetooth-кадра")
             }
         } finally {
             activeSocket.compareAndSet(socket, null)
@@ -141,7 +159,8 @@ internal class BluetoothRfcommLink(
         val SERVICE_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805f9b34fb")
         const val RECONNECT_MS = 10_000L
         private const val CONNECT_MS = 25_000L
-        private const val HANDSHAKE_MS = 20_000L
+        private const val HANDSHAKE_MS = 30_000L
+        private const val IDLE_MS = 300_000L
         private const val FRAME_MS = 90_000L
 
         fun hasPermission(context: Context): Boolean = Build.VERSION.SDK_INT < 31 ||

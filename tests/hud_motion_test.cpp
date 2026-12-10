@@ -16,4 +16,9 @@ int main() {
   assert(hm::inboxInterval(60000,true)>hm::inboxInterval(0,false));
   m.snap(hm::Send,0xffffff00u);m.set(hm::Wave,0xffffff00u);m.sample(0x000001eeu,b);
   assert(b[hm::Wave]==1);
+  assert(hm::backgroundPoll(30000,60000,60000,true,true,false,false)==hm::Poll::Health);
+  assert(hm::backgroundPoll(1000,60000,60000,true,true,false,false)==hm::Poll::None);
+  assert(hm::backgroundPoll(1000,60000,60000,true,false,false,false)==hm::Poll::Inbox);
+  assert(hm::backgroundPoll(1000,2000,60000,true,true,true,false)==hm::Poll::Ack);
+  assert(hm::backgroundPoll(1000,60000,60000,true,false,false,true)==hm::Poll::None);
 }

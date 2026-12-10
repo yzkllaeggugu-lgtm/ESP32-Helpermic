@@ -243,10 +243,10 @@ private fun HelperApp(vm: HelperViewModel) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text("Удерживай большую M5, пока говоришь. Отпусти — запись уйдёт на телефон, а текст или ответ появится на стике.")
-                Text("Короткое M5 — вверх по тексту, B — вниз. Удержи B 2,5 секунды для меню Wi-Fi: B листает, M5 выбирает. Для сопряжения введи в приложении 8 цифр с экрана стика.")
+                Text("Короткое M5 — вверх по тексту, B — вниз. Удержи B 2,5 секунды для настройки Bluetooth в новой прошивке.")
                 Text("Bluetooth передаёт запись со стика на телефон без точки доступа. Телефон распознаёт речь и отправляет текст в API через свою обычную сеть, включая VPN. WDTT менять не нужно.")
-                Text("Для первого сопряжения удерживай B 5 секунд. В настройках Bluetooth телефона выбери HelperMic и сравни код на обоих экранах: M5 — подтвердить, B — отклонить. Затем выбери стик в приложении и включи связь.")
-                Text("Wi-Fi остаётся дополнительным режимом. Короткое B на экране настройки стика переключает Bluetooth и Wi-Fi. Для работы без интернета скачай модель речи и отключи ответ ИИ.")
+                Text("Для первого сопряжения удерживай B 2,5 секунды (0.6.1 и новее). В настройках Bluetooth телефона выбери HelperMic и сравни код на обоих экранах: M5 — подтвердить, B — отклонить. Затем выбери стик в приложении и включи связь.")
+                Text("Wi-Fi доступен только на старых прошивках; начиная с 0.6.1 используется Bluetooth. Для работы без интернета скачай модель речи и отключи ответ ИИ.")
                 Text("Заметки можно создавать и редактировать во вкладке «Заметки». Два коротких нажатия M5 открывают меню чатов и заметок.")
                 Text("Яндекс-клавиатура не принимает запись стика через публичный API. Локальный Whisper работает с самой записью; микрофон телефона приложению не нужен.", color = Muted)
                 Text("HelperMic ${BuildConfig.VERSION_NAME} · Android 10+ · ARM64\nWhisper.cpp / GGML — MIT. Модели Whisper — MIT. Лицензии включены в APK.", fontSize = 12.sp, color = Muted)
@@ -262,7 +262,8 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
     val context = LocalContext.current
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(bridge.running) { while (true) { now = System.currentTimeMillis(); delay(2000) } }
-    val connected = bridge.running && bridge.lastDeviceSeenAt > 0 && now - bridge.lastDeviceSeenAt < 25_000
+    val connected = bridge.running && bridge.lastDeviceSeenAt > 0 &&
+        (settings.linkTransport == LinkTransport.BLUETOOTH || now - bridge.lastDeviceSeenAt < 25_000)
     val processing = bridge.activeJob?.status?.finished == false
     val bluetoothMode = settings.linkTransport == LinkTransport.BLUETOOTH
     val modelReady = vm.models.isInstalled(settings.offlineModelId)

@@ -1,4 +1,8 @@
-# HelperMic firmware 0.6.1 — Fluid HUD / Bluetooth-only
+# HelperMic 0.6.2 — Bluetooth stability and unit layout
+
+Firmware: keep the normal CPU clock (remove the experimental 80 MHz switch), keep adaptive backlight/refresh and Bluetooth-only mode. Maintain a health request even in menu screens, including when dark; never overlap recording or an active job. Keep inbox delivery deferred while browsing. Android: separate five-minute idle wait from 90-second partial-frame processing deadline; connected badge follows the authenticated RFCOMM connection instead of a 25-second last-request window. Handshake deadlines extended. Firmware: merge adjacent Cyrillic/Latin length and area/volume units with inline superscripts and punctuation before wrapping. Regression tests cover the reported split unit and menu polling. Actual radio drop cause and endurance still need a device test. Update both APK and BIN; use app-only flash at 0x10000 without erase-all to keep the pairing.
+
+## Previous: HelperMic firmware 0.6.1 — Fluid HUD / Bluetooth-only
 
 New firmware for M5StickC Plus2 (240×135). Existing Android 0.6.0 remains compatible; use Bluetooth in the phone app. Boot logo/particles and real initialization statuses; nonblocking 750 ms audio upload → waveform → AI core → response transitions; 480 ms menu slide with dimmed/scaled backdrop and 270 ms highlight tween. Original microphone capture and math layout retained. Long M5 records; double M5 opens menu; B next, M5 select, hold B back. Hold B 2.5 s outside lists to enter Bluetooth pairing. Previous Bluetooth token is retained, legacy Wi-Fi users must pair again. Firmware no longer initializes Wi-Fi, scans hotspots, hosts a setup AP or calls cloud APIs directly. All cloud operations remain in Android.
 

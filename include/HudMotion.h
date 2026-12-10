@@ -87,4 +87,13 @@ inline PowerMode powerMode(uint32_t idle,bool active,bool autoBlank) {
 }
 inline uint32_t inboxInterval(uint32_t idle,bool screenOff) { return screenOff?15000u:idle>=20000?8000u:2000u; }
 inline uint32_t healthInterval(uint32_t idle,bool screenOff) { return screenOff?60000u:idle>=20000?30000u:10000u; }
+enum class Poll { None, Health, Inbox, Ack };
+inline Poll backgroundPoll(uint32_t healthAge,uint32_t inboxAge,uint32_t idle,bool dark,bool menu,bool ack,bool pendingInbox) {
+  // Health reaches the phone at least every 30 s in menus, 60 s otherwise.
+  const uint32_t healthDue=menu?std::min(30000u,healthInterval(idle,dark)):healthInterval(idle,dark);
+  if(healthAge>=healthDue)return Poll::Health;
+  if(ack&&inboxAge>=2000)return Poll::Ack;
+  if(!menu&&!ack&&!pendingInbox&&inboxAge>=inboxInterval(idle,dark))return Poll::Inbox;
+  return Poll::None;
+}
 }

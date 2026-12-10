@@ -14,14 +14,13 @@ extern "C" bool btInUse() { return true; }
 #include "BluetoothLink.h"
 #include "MathLayout.h"
 #include "HudRenderer.h"
-#include <esp32-hal-cpu.h>
 #include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 
-constexpr char VERSION[] = "0.6.1";
+constexpr char VERSION[] = "0.6.2";
 // Buffer two blocks ahead: the previous 320-sample capture loop emptied
 // M5Unified's recording queue every 20 ms, repeatedly resetting its filters.
 constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 1024, HEADROOM = 1024;
@@ -113,8 +112,8 @@ bool validToken(const String &token) {
 hm::Motion hudMotion;
 hm::Tween menuMotion, selectionMotion;
 uint32_t bootStarted=0, lastActivity=0, batteryAt=0, answerAt=0;
-bool bootActive=false, revealAnswer=false, autoBlank=true, slowCpu=false;
-bool swappedPixels=false, pixelFormatOK=false, ecoCpu=true;
+bool bootActive=false, revealAnswer=false, autoBlank=true;
+bool swappedPixels=false, pixelFormatOK=false;
 int batteryLevel=0;
 uint8_t brightness=145, appliedBrightness=255;
 uint16_t* previousFrame=nullptr;
@@ -133,7 +132,6 @@ void applyBrightness(uint8_t value) {
 void touchUi() {
   lastActivity=millis();
   applyBrightness(brightness);
-  if(slowCpu && !workerActive() && setCpuFrequencyMhz(240)) slowCpu=false;
 }
 bool powerTick() {
   const uint32_t now=millis(),idle=now-lastActivity;
@@ -142,12 +140,6 @@ bool powerTick() {
   const uint8_t wanted=mode==hm::PowerMode::Off?0:mode==hm::PowerMode::Dim?uint8_t(24):brightness;
   const bool changed=wanted!=appliedBrightness;
   applyBrightness(wanted);
-  // 80 MHz retains the normal ESP32 APB clock. Avoid clock changes during transfers.
-  if(ecoCpu && !active && idle>=20000 && !slowCpu && !workerActive()) {
-    if(setCpuFrequencyMhz(80))slowCpu=true;
-  } else if(!recording && (active||idle<20000||!ecoCpu) && slowCpu && !workerActive()) {
-    if(setCpuFrequencyMhz(240))slowCpu=false;
-  }
   if(wanted && now-batteryAt>=15000){batteryAt=now;batteryLevel=M5.Power.getBatteryLevel();}
   return changed;
 }
@@ -312,7 +304,7 @@ void snapshotMenu(int kind,uint32_t now) {
   if(kind==1){count=MENU_COUNT;selected=selectedMenu;menuVisual.title="MAIN MENU";}
   else if(kind==2){count=phoneChats.size();selected=selectedChat;menuVisual.title="PHONE CHATS";}
   else if(kind==3){count=phoneNotes.size();selected=selectedNote;menuVisual.title="PHONE NOTES";}
-  else {count=5;selected=selectedSetting;menuVisual.title="SETTINGS";}
+  else {count=4;selected=selectedSetting;menuVisual.title="SETTINGS";}
   const size_t first=count>4?std::min(selected>2?selected-2:0,count-4):0;
   menuVisual.kind=kind;menuVisual.count=int(count);menuVisual.selected=int(selected);menuVisual.first=int(first);
   menuVisual.row=count?int(selected-first):-1;
@@ -330,7 +322,6 @@ void snapshotMenu(int kind,uint32_t now) {
       case 0:menuVisual.label[j]="Bluetooth pairing";break;
       case 1:menuVisual.label[j]=String("Brightness: ")+BrightnessNames[brightnessIndex];break;
       case 2:menuVisual.label[j]=String("Auto screen off: ")+(autoBlank?"ON":"OFF");break;
-      case 3:menuVisual.label[j]=String("Eco CPU: ")+(ecoCpu?"ON":"OFF");break;
       default:menuVisual.label[j]="Back";break;
       }
     }
@@ -512,7 +503,7 @@ void showResult(const String &name, const String &text) {
     if(codeFence || (!splitter.pending()&&(trimmed.startsWith("~~~") || (trimmed.length()>=3 && trimmed[0]==char(96)&&trimmed[1]==char(96)&&trimmed[2]==char(96)))))
       addPlain(segment);
     else {
-      for(const auto& span:splitter.line(segment.c_str())) {
+      for(const auto& span:stickmath::displaySpans(splitter.line(segment.c_str()))) {
         if(lines.size()>=500)break;
         if(span.math) addMath(span.text);
         else addPlain(String(span.text.c_str()));
@@ -542,7 +533,7 @@ void loadConfig() {
   }
   brightnessIndex=std::min(size_t(2),size_t(prefs.getUChar("bright_idx",1)));
   brightness=BrightnessValues[brightnessIndex];
-  autoBlank=prefs.getBool("auto_blank",true);ecoCpu=prefs.getBool("eco_cpu",true);
+  autoBlank=prefs.getBool("auto_blank",true);
 }
 void startBluetooth(bool pairing) {
   configuring=pairing;
@@ -718,7 +709,7 @@ bool bluetoothHandshake(uint32_t generation, const String &savedToken, String &d
   const auto connection = bluetooth.snapshot();
   if (!connection.connected || connection.generation != generation) { detail = "Phone disconnected"; return false; }
   const uint32_t started = connection.connectedAt;
-  constexpr uint32_t timeout = 20000;
+  constexpr uint32_t timeout = 25000;
   JsonDocument header;
   if (!bluetoothReadHeader(generation, header, started, timeout, detail) ||
       !header["v"].is<uint32_t>() || !header["id"].is<uint32_t>() || !header["length"].is<uint32_t>() ||
@@ -1265,7 +1256,6 @@ void chooseSettings() {
     brightnessIndex=(brightnessIndex+1)%3;brightness=BrightnessValues[brightnessIndex];
     prefs.putUChar("bright_idx",uint8_t(brightnessIndex));touchUi();
   } else if(selectedSetting==2) { autoBlank=!autoBlank;prefs.putBool("auto_blank",autoBlank); }
-  else if(selectedSetting==3) { ecoCpu=!ecoCpu;prefs.putBool("eco_cpu",ecoCpu); }
   else {openMainMenu();return;}
   draw();
 }
@@ -1275,6 +1265,16 @@ void requestPairing() {
     bluetooth.disconnect(bluetooth.snapshot().generation);
     working("CANCELLING","Opening Bluetooth setup...");
   } else startBluetoothSetup();
+}
+// Maintain the authenticated stream even in menus. Keepalive never interrupts
+// recording or an active request; do not fetch inbox entries while browsing.
+void serviceBackgroundLink(bool menu) {
+  if(busy||recording||configuring||pendingSetup||pendingRecording||aHeld||bHeld||workerActive()||!phoneLinkReady())return;
+  const uint32_t now=millis(),idle=now-lastActivity;
+  const auto task=hm::backgroundPoll(now-lastHealth,now-lastInbox,idle,appliedBrightness==0,menu,pendingAck.length()!=0,!pendingInboxId.isEmpty());
+  if(task==hm::Poll::Health){lastHealth=now;startWorker(JobKind::Health);}
+  else if(task==hm::Poll::Ack){lastInbox=now;startWorker(JobKind::Acknowledge,pendingAck);}
+  else if(task==hm::Poll::Inbox){lastInbox=now;startWorker(JobKind::Inbox);}
 }
 void loop() {
   M5.update();
@@ -1294,7 +1294,7 @@ void loop() {
   const bool changedPower=powerTick();
   if(changedPower&&appliedBrightness)draw();
   auto connection=bluetooth.snapshot();
-  if(connection.connected&&!connection.authenticated&&millis()-connection.connectedAt>=20000) {
+  if(connection.connected&&!connection.authenticated&&millis()-connection.connectedAt>=25000) {
     bluetooth.disconnect(connection.generation);connection=bluetooth.snapshot();
   }
   if(connection.authenticated!=wasConnected) {
@@ -1327,7 +1327,7 @@ void loop() {
     if(M5.BtnB.wasReleased()&&bHeld) {
       bHeld=false;menuError="";
       if(mainMenu)selectedMenu=(selectedMenu+1)%MENU_COUNT;
-      else if(settingsMenu)selectedSetting=(selectedSetting+1)%5;
+      else if(settingsMenu)selectedSetting=(selectedSetting+1)%4;
       else if(!chatsLoading&&!phoneChats.empty())selectedChat=(selectedChat+1)%phoneChats.size();
       draw();
     }
@@ -1339,6 +1339,7 @@ void loop() {
       }
       return;
     }
+    serviceBackgroundLink(true);
     redrawIfDue();delay(appliedBrightness?5:25);return;
   }
   if(notesMenu) {
@@ -1350,6 +1351,7 @@ void loop() {
       bHeld=false;if(!notesLoading&&!phoneNotes.empty())selectedNote=(selectedNote+1)%phoneNotes.size();draw();
     }
     if(M5.BtnA.wasReleased()&&!notesLoading){openSelectedNote();return;}
+    serviceBackgroundLink(true);
     redrawIfDue();delay(appliedBrightness?5:25);return;
   }
   if(M5.BtnA.wasPressed()){aStart=millis();aHeld=!busy;}
@@ -1383,12 +1385,7 @@ void loop() {
   if(M5.BtnB.wasReleased()&&bHeld) {
     bHeld=false;if(resultPage&&visibleResultEnd<lines.size()){++topLine;revealAnswer=false;draw();}
   }
-  if(!busy&&!recording&&!workerActive()&&phoneLinkReady()) {
-    const uint32_t now=millis(),idle=now-lastActivity;
-    if(pendingAck.length()&&now-lastInbox>=2000){lastInbox=now;startWorker(JobKind::Acknowledge,pendingAck);}
-    else if(now-lastHealth>=hm::healthInterval(idle,appliedBrightness==0)){lastHealth=now;startWorker(JobKind::Health);}
-    else if(now-lastInbox>=hm::inboxInterval(idle,appliedBrightness==0)){lastInbox=now;startWorker(JobKind::Inbox);}
-  }
+  serviceBackgroundLink(false);
   redrawIfDue();
   delay(appliedBrightness?(busy?5:10):25);
 }
