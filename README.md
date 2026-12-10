@@ -1,4 +1,10 @@
-# HelperMic 0.6.0
+# HelperMic firmware 0.6.1 — Fluid HUD / Bluetooth-only
+
+New firmware for M5StickC Plus2 (240×135). Existing Android 0.6.0 remains compatible; use Bluetooth in the phone app. Boot logo/particles and real initialization statuses; nonblocking 750 ms audio upload → waveform → AI core → response transitions; 480 ms menu slide with dimmed/scaled backdrop and 270 ms highlight tween. Original microphone capture and math layout retained. Long M5 records; double M5 opens menu; B next, M5 select, hold B back. Hold B 2.5 s outside lists to enter Bluetooth pairing. Previous Bluetooth token is retained, legacy Wi-Fi users must pair again. Firmware no longer initializes Wi-Fi, scans hotspots, hosts a setup AP or calls cloud APIs directly. All cloud operations remain in Android.
+
+Power: default 145/255 backlight, dim to 24 after 20 s idle, turn off after 60 s (toggle in Settings); input and new answers wake the screen. Eco CPU optionally runs at 80 MHz after 20 s idle, restores 240 MHz for interaction; no clock changes during active worker/mic/confirmation. Idle refresh falls to 15–30 s and inbox/health poll slows to 15/60 s when dark. Bluetooth remains connected (no forced deep/light sleep). IMU initialization disabled. These are engineering targets, not measured battery-life or FPS claims; device testing required. For most users use the app-only BIN at 0x10000 with erase-all OFF. Android UI still includes legacy Wi-Fi controls for older firmware; do not use them with 0.6.1.
+
+## Previous release: HelperMic 0.6.0
 
 Android and firmware 0.6.0: double M5 opens the main menu. Continue, New chat, My chats, Quick request, Notes, Settings and Back. B cycles, M5 selects, hold B returns. Chats are stored only in Android private storage; the stick retrieves temporary summaries and the most recent exchange. Android Chats tab supports text input, editing, deletion, regeneration, per-chat prompt and context depth. Quick mode sends no previous turns. Limits: 50 chats, 200 turns per chat, 500 total, context up to 16 KB. Existing math rendering is retained. Install both updated components. Hardware validation is required.
 
