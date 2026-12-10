@@ -1,5 +1,14 @@
 # HelperMic 0.5.5
 
+## Notes on phone and stick: Android 0.5.7 + firmware 0.5.5
+
+Create, name, edit, and delete notes in the Android Notes tab. Each note has a title up to 64 characters / 100 UTF-8 bytes and body up to 8,000 UTF-8 bytes (80 notes maximum). Notes are kept only in the Android app's private storage, atomically saved, with no cloud sync and no replication to the stick. Uninstalling the app deletes them; back up your notes before uninstalling. Notes support the existing Markdown, inline code, code blocks, and LaTeX renderer on the phone. The stick uses its existing compact Markdown / math presentation.
+
+M5StickC Plus2 controls: double-tap the big M5 button twice quickly (two short taps within 370 ms) to load the list directly from the phone through the already authenticated Bluetooth connection or the authenticated Wi-Fi link. In the list, tap B for the next note and M5 to load its body. In the note, tap M5 to scroll up and B to scroll down. Hold B for about one second in a note to return to its list, and hold B in the list to exit to the main screen. Long hold M5 (350ms) still records speech normally. The list is freshly fetched whenever you double-tap M5, so recent phone edits are visible without flashing the stick or copying files.
+
+The phone serves read-only authenticated GET /v1/notes and GET /v1/notes/{id} endpoints. They share the original Bluetooth/Wi-Fi authentication and its 16-KiB response limit; note texts are never transferred until opened. API keys, model settings and microphone recordings are not part of this feature. When HelperMic's foreground connection is stopped, notes cannot be opened on the stick. Upgrading the Android APK over an existing installation preserves all previous settings and installed models. Firmware 0.5.5 is an application-only BIN at offset 0x10000, erase-all OFF.
+
+
 ## Android 0.5.6: Bluetooth/STT with phone locked or app off-screen
 
 The companion runs a foreground connected-device service with a visible, persistent notification. Once the user taps **Enable connection**, it now persists explicit user intent for system START_STICKY restarts, including process recreation after memory pressure. A partial CPU wake lock is maintained while the foreground link service is enabled (default ON, user can switch OFF) with 10-minute bounded acquisition renewed every 5 minutes. This can consume additional battery, but is intended to keep RFCOMM data and Android on-device recognition processing while the display is locked.

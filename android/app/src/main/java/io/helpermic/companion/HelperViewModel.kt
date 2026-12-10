@@ -30,6 +30,7 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
     val models = ModelRepository(application)
     val diagnostics = manager.diagnostics
     val savedAudio = diagnostics.audio
+    val notes = manager.noteStore.notes
     val diagnosticEvents = diagnostics.events
     private val _operation = MutableStateFlow<String?>(null)
     val operation = _operation.asStateFlow()
@@ -114,6 +115,15 @@ class HelperViewModel(application: Application) : AndroidViewModel(application) 
         announce("Модель удалена")
     }
     fun clearHistory() { manager.clearHistory() }
+    fun saveNote(id: String?, title: String, text: String, onSaved: () -> Unit = {}) = operation("Сохраняем заметку…") {
+        withContext(Dispatchers.IO) { manager.noteStore.upsert(id, title, text) }
+        onSaved()
+        announce("Заметка сохранена на телефоне")
+    }
+    fun deleteNote(id: String) = operation("Удаляем заметку…") {
+        withContext(Dispatchers.IO) { manager.noteStore.delete(id) }
+        announce("Заметка удалена")
+    }
     fun deleteAudio(id: String) = operation("Удаляем WAV…") {
         withContext(Dispatchers.IO) { diagnostics.remove(id) }
         announce("WAV удалён")

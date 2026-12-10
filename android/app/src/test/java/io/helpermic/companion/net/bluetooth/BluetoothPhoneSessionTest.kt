@@ -111,6 +111,30 @@ class BluetoothPhoneSessionTest {
         assertTrue(response.body.isNotEmpty())
     }
 
+    @Test fun authenticatedNotesEndpointsAreReadOnlyAndHaveValidatedIds() {
+        val session = authenticated()
+        val list = session.handle(request(1, "GET", "/v1/notes")) { incoming ->
+            assertEquals("/v1/notes", incoming.path)
+            BridgeHttpServer.Response(200, """{"notes":[]}""")
+        }
+        assertEquals(200, list.header.getInt("status"))
+        val id = "a".repeat(32)
+        val note = session.handle(request(2, "GET", "/v1/notes/$id")) { incoming ->
+            assertEquals("/v1/notes/$id", incoming.path)
+            BridgeHttpServer.Response(200, """{"id":"$id","title":"Test","body":"hello"}""")
+        }
+        assertEquals(200, note.header.getInt("status"))
+        for (invalid in listOf(
+            request(3, "GET", "/v1/notes/nothex"),
+            request(3, "GET", "/v1/notes/$id", "", byteArrayOf(1)),
+            request(3, "POST", "/v1/notes/$id")
+        )) {
+            assertThrows(IOException::class.java) {
+                session.handle(invalid) { BridgeHttpServer.Response(200, "{}") }
+            }
+        }
+    }
+
     private fun authenticated() = BluetoothPhoneSession(token, address).also { it.acceptHelloAck(ack()) }
 
     private fun ack(mac: String = address) = BluetoothFrame(JSONObject()

@@ -53,7 +53,8 @@ internal class BluetoothPhoneSession(private val token: String, private val expe
         val method = BluetoothFrameCodec.string(header, "method")
         val path = BluetoothFrameCodec.string(header, "path")
         val contentType = BluetoothFrameCodec.string(header, "content_type")
-        val getAllowed = path == "/v1/health" || path == "/v1/inbox" || JOB_PATH.matches(path)
+        val getAllowed = path == "/v1/health" || path == "/v1/inbox" || path == "/v1/notes" ||
+            NOTE_PATH.matches(path) || JOB_PATH.matches(path)
         val ackAllowed = ACK_PATH.matches(path)
         when {
             method == "GET" && getAllowed -> if (length != 0 || contentType.isNotEmpty()) fail("GET Bluetooth-запрос должен быть пустым")
@@ -83,6 +84,7 @@ internal class BluetoothPhoneSession(private val token: String, private val expe
     private companion object {
         val MAC = Regex("(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
         val JOB_PATH = Regex("/v1/jobs/[0-9a-f]{32}")
+        val NOTE_PATH = Regex("/v1/notes/[0-9a-f]{32}")
         val ACK_PATH = Regex("/v1/inbox/[0-9a-f]{32}/ack")
     }
 }

@@ -214,7 +214,7 @@ private fun HelperApp(vm: HelperViewModel) {
                 if (operation != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Lime, trackColor = Raised)
                 when (Tab.entries[tab]) {
                     Tab.DEVICE -> DeviceScreen(settings, bridge, operation, stick, vm,
-                        onStart = { startBridge() }, onSpeech = { tab = 1 }, onHistory = { tab = 3 }, onRefreshBluetooth = { refreshBluetooth() })
+                        onStart = { startBridge() }, onSpeech = { tab = 1 }, onHistory = { tab = 4 }, onRefreshBluetooth = { refreshBluetooth() })
                     Tab.SPEECH -> SpeechScreen(settings, download, revision, vm, onImport = { id ->
                         importId = id; importFile.launch(arrayOf("application/octet-stream", "*/*"))
                     })

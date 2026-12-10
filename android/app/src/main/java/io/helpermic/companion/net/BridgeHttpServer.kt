@@ -103,6 +103,7 @@ class BridgeHttpServer(
             } ?: if (method == "POST") throw HttpError(411) else 0
             if (bodySize > MAX_BODY) throw HttpError(413)
             if (method == "GET" && bodySize != 0) throw HttpError(400)
+            if (method == "GET" && path.startsWith("/v1/notes/") && !path.matches(Regex("/v1/notes/[0-9a-f]{32}"))) throw HttpError(400)
             if (method == "POST") {
                 val isAck = path.matches(Regex("/v1/inbox/[0-9a-f]{32}/ack"))
                 if (pairingRequest) {

@@ -13,6 +13,8 @@ import io.helpermic.companion.data.BondedStick
 import io.helpermic.companion.data.BridgeState
 import io.helpermic.companion.data.JobStatus
 import io.helpermic.companion.data.LinkTransport
+import io.helpermic.companion.data.NoteStore
+import io.helpermic.companion.data.NoteLimits
 import io.helpermic.companion.data.RecognitionMode
 import io.helpermic.companion.data.SettingsStore
 import io.helpermic.companion.data.StickInfo
@@ -54,6 +56,7 @@ class CompanionManager private constructor(context: Context) {
     private val recognizer = OfflineRecognizer(app)
     private val androidRecognizer = AndroidSpeechRecognizer(app)
     val diagnostics = DiagnosticStore(app)
+    val noteStore = NoteStore(app)
     private val api = OpenAiClient()
     private val provisioner = DeviceProvisioner(app)
     private val workScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -295,6 +298,15 @@ class CompanionManager private constructor(context: Context) {
             } catch (_: Exception) {
                 response(500, JSONObject().put("error", "Cannot save pairing"))
             }
+        }
+        if (request.method == "GET" && request.path == "/v1/notes") {
+            return response(200, noteStore.listForStick())
+        }
+        if (request.method == "GET" && request.path.startsWith("/v1/notes/")) {
+            val id = request.path.removePrefix("/v1/notes/")
+            if (!NoteLimits.ID.matches(id)) return response(400, JSONObject().put("error", "Invalid note ID"))
+            return noteStore.noteForStick(id)?.let { response(200, it) }
+                ?: response(404, JSONObject().put("error", "Note no longer exists on phone"))
         }
         if (request.method == "GET" && request.path == "/v1/health") {
             val reason = readinessError(_settings.value)
