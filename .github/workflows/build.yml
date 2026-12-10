@@ -23,6 +23,8 @@ jobs:
       - run: pip install platformio==6.1.18
       - name: Verify Wi-Fi reconnect scenarios
         run: python scripts/test_wifi_connection.py
+      - name: Verify continuous mic capture queue
+        run: python scripts/test_continuous_capture.py
       - run: pio run
       - name: Verify Arduino BT memory is retained before setup
         run: python scripts/verify_bt_memory.py
@@ -32,7 +34,7 @@ jobs:
         run: python scripts/package_firmware.py
       - uses: actions/upload-artifact@v4
         with:
-          name: HelperMic-0.5.3-firmware
+          name: HelperMic-0.5.4-firmware
           if-no-files-found: error
           path: dist/firmware/
   android:

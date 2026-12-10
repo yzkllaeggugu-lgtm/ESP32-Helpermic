@@ -251,10 +251,12 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.5.3";
+constexpr char VERSION[] = "0.5.4";
 // Requested fixed phone-hotspot password. Public in repo and firmware.
 constexpr char HOTSPOT_PASSWORD[] = "987456654123";
-constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 320, HEADROOM = 1024;
+// Buffer two blocks ahead: the previous 320-sample capture loop emptied
+// M5Unified's recording queue every 20 ms, repeatedly resetting its filters.
+constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 1024, HEADROOM = 1024;
 constexpr size_t MAX_REPLY = 16384, MAX_SETUP_HEADERS = 1536, MAX_SETUP_BODY = 1536;
 constexpr uint32_t HEALTH_INTERVAL_MS = 10000, INBOX_INTERVAL_MS = 2000;
 constexpr uint16_t BG = 0x0841, MUTED = 0x94B2, LINE = 0x3186;
@@ -292,6 +294,26 @@ uint8_t *storage = nullptr;
 int16_t *audio = nullptr;
 size_t used = 0;
 float level = 0;
+// Completed buffers (only) are valid for upload. The producer owns reserved
+// offsets; its release callback runs on the M5Unified capture task.
+std::atomic<size_t> captureCompleted{0}, captureReserved{0};
+std::atomic<bool> captureEnabled{false}, captureFailed{false};
+
+void onMicrophoneBlock(void *, void *data, size_t samples) {
+  // Library invokes us after releasing the filled buffer. Maintain a second
+  // queued request BEFORE the current one finishes, so audio is gapless.
+  const size_t at = captureCompleted.fetch_add(samples, std::memory_order_release);
+  if (at + samples > LIMIT) { captureFailed.store(true, std::memory_order_release); return; }
+  if (!captureEnabled.load(std::memory_order_acquire)) return;
+  const size_t next = captureReserved.load(std::memory_order_relaxed);
+  if (next >= LIMIT) return;
+  const size_t count = std::min(CHUNK, LIMIT - next);
+  captureReserved.store(next + count, std::memory_order_relaxed);
+  // record() from this callback at the same rate is explicitly supported by
+  // M5Unified 0.2.29. Never call begin() or end() in this callback.
+  if (!M5.Mic.record(audio + next, count, RATE)) captureFailed.store(true, std::memory_order_release);
+}
+
 std::vector<String> lines;
 std::vector<uint8_t> lineStyles;
 size_t topLine = 0;
@@ -1534,7 +1556,26 @@ void serviceInboxDisplay() {
   pendingInboxTitle = ""; pendingInboxText = "";
 }
 void sendRecording() {
-  recording = false; M5.Mic.end(); level = 0;
+  recording = false;
+  captureEnabled.store(false, std::memory_order_release);
+  // This waits for the capture task to finish; no released buffers are in use
+  // by the main task until end() has returned.
+  M5.Mic.end();
+  M5.Mic.setBufferReleaseCallback(nullptr, nullptr);
+  used = captureCompleted.load(std::memory_order_acquire);
+  level = 0;
+  if (captureFailed.load(std::memory_order_acquire)) {
+    error("Microphone buffer queue failed. Try recording again."); return;
+  }
+  // Suppress start-of-recording mic/DC transient and release-button pop without
+  // cropping consonants or changing the normal recording gain.
+  const size_t fadeIn = std::min(used, size_t(RATE * 12 / 100));
+  for (size_t i = 0; i < fadeIn; ++i) audio[i] = int16_t(int32_t(audio[i]) * int32_t(i) / int32_t(fadeIn));
+  const size_t fadeOut = std::min(used / 2, size_t(RATE * 3 / 100));
+  for (size_t i = 0; i < fadeOut; ++i) {
+    const size_t index = used - fadeOut + i;
+    audio[index] = int16_t(int32_t(audio[index]) * int32_t(fadeOut - i - 1) / int32_t(fadeOut));
+  }
   if (companionMode && !bluetoothMode && !pairedWithPhone) {
     error("Pair the stick with HelperMic Android. Code: " + pairPin); return;
   }
@@ -1550,7 +1591,22 @@ void beginRecording() {
   if (busy || pendingSetup) return;
   if (!storage) { error("PSRAM unavailable"); return; }
   if (!M5.Mic.begin()) { error("Microphone failed"); return; }
-  used = 0; level = 0; recording = true; resultPage = false; title = "RECORDING"; draw();
+  used = 0; level = 0;
+  captureCompleted.store(0, std::memory_order_relaxed);
+  captureReserved.store(CHUNK * 2, std::memory_order_relaxed);
+  captureFailed.store(false, std::memory_order_relaxed);
+  captureEnabled.store(true, std::memory_order_release);
+  M5.Mic.setBufferReleaseCallback(nullptr, onMicrophoneBlock);
+  // Prequeue BOTH buffers. The capture task can refill a released slot itself
+  // while another request is already in flight; no 20-ms restart gaps.
+  if (!M5.Mic.record(audio, CHUNK, RATE) ||
+      !M5.Mic.record(audio + CHUNK, CHUNK, RATE)) {
+    captureEnabled.store(false, std::memory_order_release);
+    M5.Mic.end();
+    M5.Mic.setBufferReleaseCallback(nullptr, nullptr);
+    error("Microphone could not start continuous recording."); return;
+  }
+  recording = true; resultPage = false; title = "RECORDING"; draw();
 }
 void setup() {
   auto cfg = M5.config(); M5.begin(cfg); M5.Display.setRotation(1);
@@ -1634,17 +1690,19 @@ void loop() {
   if (M5.BtnA.wasPressed()) { aStart = millis(); aHeld = !busy; }
   if (M5.BtnB.wasPressed()) { bStart = millis(); bHeld = true; }
   if (recording) {
-    if (!M5.BtnA.isPressed() || used + CHUNK > LIMIT) { aHeld = false; sendRecording(); return; }
-    if (M5.Mic.record(audio + used, CHUNK, RATE)) {
-      const uint32_t started = millis();
-      while (M5.Mic.isRecording() && millis() - started < 1000) delay(1);
-      if (M5.Mic.isRecording()) { M5.Mic.end(); error("Microphone timeout"); return; }
-      used += CHUNK;
+    const size_t ready = captureCompleted.load(std::memory_order_acquire);
+    if (captureFailed.load(std::memory_order_acquire)) { sendRecording(); return; }
+    if (!M5.BtnA.isPressed() || ready >= LIMIT) { aHeld = false; sendRecording(); return; }
+    if (ready > used) {
       int peak = 0;
-      for (size_t i = used - CHUNK; i < used; ++i) { const int v = abs(int(audio[i])); if (v > peak) peak = v; }
+      for (size_t i = used; i < ready; ++i) {
+        const int v = abs(int(audio[i])); if (v > peak) peak = v;
+      }
+      used = ready;
       level = 0.65f * level + 0.35f * fminf(30.0f, peak / 350.0f);
-      if (millis() - lastDraw >= 60) draw();
-    } else { M5.Mic.end(); error("Microphone capture failed"); }
+    }
+    if (millis() - lastDraw >= 60) draw();
+    delay(1);
     return;
   }
   if (!busy && aHeld && M5.BtnA.isPressed() && millis() - aStart >= 350) { aHeld = false; beginRecording(); return; }

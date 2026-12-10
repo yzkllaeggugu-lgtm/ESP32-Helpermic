@@ -1,5 +1,14 @@
 # HelperMic 0.5.5
 
+## Firmware 0.5.4: gapless microphone capture (audio boundary repair)
+
+Two diagnostic WAV samples from the stick showed repeatable sudden amplitude jumps at nearly every 320-sample (20 ms) boundary. The actual spoken portions were far below the clipping threshold (about 4-17% peak), while large peaks appeared primarily at start/stop. The previous application called M5Unified `record(..., 320, 16000)`, waited for all capture slots to drain and then requested another 320-sample block. M5Unified 0.2.29 resets its oversampling/filter state when the queue drains, explaining the periodic audible clicking and missing continuity.
+
+This firmware change switches to **two prequeued 1024-sample buffers (64 ms)** and refills released slots directly from M5Unified's documented buffer-release callback. The background capture task never waits for the UI loop to issue another block. The callback tracks exact numbers of fully written samples, and the final upload never includes uninitialized/partial samples. Startup and stop ramps reduce transient pops. Gain is unchanged: reducing it would weaken already-quiet speech. Bluetooth and the Android app (0.5.5) are unchanged.
+
+Install **HelperMic-0.5.4.bin** at **0x10000**, erase-all **OFF**, to keep the current pairing and settings. Do not use the full image unless you intend to reset ESP32 settings. Compare WAV files from normal speaking volume in Android History before and after flashing. CI verifies firmware compilation and the queue's scheduling model; only on-device recording can confirm acoustic improvement.
+
+
 ## Rich answer formatting (Android 0.5.5 + firmware 0.5.3)
 
 AI answers are preserved as Markdown and presented using Markwon on Android: headings, strong/emphasis, strikethrough, quotes, numbered/bulleted/task lists, links, code spans, fenced code blocks, tables, and offline-rendered LaTeX formulas. Common LaTeX notations `$..., `$...$`, `\\(...\\)`, and `\\[...\\]` are normalized for Markwon. Fonts, colors, and code blocks render on the phone without downloading assets. Embedded network images are not fetched. The original, unmodified answer is copied to clipboard using the existing button.
