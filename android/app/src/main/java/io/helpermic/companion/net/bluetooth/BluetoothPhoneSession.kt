@@ -59,6 +59,8 @@ internal class BluetoothPhoneSession(private val token: String, private val expe
         val chatAction = path in listOf("/v1/chats/new", "/v1/chats/resume", "/v1/chats/quick") || CHAT_SELECT_PATH.matches(path)
         when {
             method == "GET" && getAllowed -> if (length != 0 || contentType.isNotEmpty()) fail("GET Bluetooth-запрос должен быть пустым")
+            method == "POST" && LIVE_CHUNK.matches(path) -> if (contentType != "audio/pcm" || length !in 2..8192 || length % 2 != 0) fail("Неверный PCM-блок")
+            method == "POST" && LIVE_CONTROL.matches(path) -> if (length != 0 || contentType.isNotEmpty()) fail("Неверная команда live STT")
             method == "POST" && path == "/v1/jobs" -> if (contentType != "audio/wav") fail("Ожидается WAV со стика")
             method == "POST" && (ackAllowed || chatAction) -> if (length != 0 || contentType.isNotEmpty()) fail("Подтверждение должно быть пустым")
             else -> fail("Неизвестный маршрут Bluetooth-запроса")
@@ -84,6 +86,8 @@ internal class BluetoothPhoneSession(private val token: String, private val expe
 
     private companion object {
         val MAC = Regex("(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+        val LIVE_CHUNK = Regex("/v1/live/[0-9a-f]{32}/chunk/[0-9]{1,6}")
+        val LIVE_CONTROL = Regex("/v1/live/start|/v1/live/[0-9a-f]{32}/(?:cancel|finish/[0-9]{1,6})")
         val JOB_PATH = Regex("/v1/jobs/[0-9a-f]{32}")
         val NOTE_PATH = Regex("/v1/notes/[0-9a-f]{32}")
         val CHAT_SELECT_PATH = Regex("/v1/chats/[0-9a-f]{32}/select")

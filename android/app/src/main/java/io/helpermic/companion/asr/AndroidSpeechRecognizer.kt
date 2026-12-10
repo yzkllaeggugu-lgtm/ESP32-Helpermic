@@ -9,112 +9,123 @@ import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import io.helpermic.companion.core.WavValidator
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import java.io.FileOutputStream
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Attempts Android's ON-DEVICE recognizer with PCM supplied from the M5StickC Plus2,
- * never records the phone microphone. Some vendor recognizers ignore EXTRA_AUDIO_SOURCE;
- * without RECORD_AUDIO permission they must fail rather than opening the phone mic.
- */
+/** Both file and live input use exactly the stick's PCM. Never request phone microphone access. */
 class AndroidSpeechRecognizer(private val context: Context) {
+    private val lock = Mutex()
+
     suspend fun transcribe(wav: ByteArray, trace: (String) -> Unit): String {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            error("Для системного распознавания файла со стика нужен Android 13 или новее")
-        }
         val pcm = WavValidator.validate(wav)
-        return withTimeout(20_000) {
+        val input = Channel<ByteArray>(1)
+        input.trySend(wav.copyOfRange(pcm.offset, pcm.offset + pcm.samples * 2))
+        input.close()
+        return stream(input, 20_000, trace) {}
+    }
+
+    suspend fun stream(input: ReceiveChannel<ByteArray>, timeout: Long = 55_000,
+        trace: (String) -> Unit = {}, partial: (String) -> Unit): String = lock.withLock {
+        check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) { "Android 13+ required for external PCM" }
+        withTimeout(timeout) {
             withContext(Dispatchers.Main.immediate) {
-                check(SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
-                    "На телефоне нет доступного офлайн-распознавания Android. Выбери Whisper."
+                check(SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) { "Android STT недоступен. Выбери Whisper." }
+                val pipe = ParcelFileDescriptor.createPipe()
+                val readSide = pipe[0]
+                val writeSide = pipe[1]
+                var engine: SpeechRecognizer? = null
+                val result = CompletableDeferred<String>()
+                val eof = AtomicBoolean(false)
+                val segments = ArrayList<String>()
+                fun extract(bundle: Bundle?): String = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull().orEmpty().trim()
+                fun joined(tail: String = "") = (segments + listOf(tail)).filter { it.isNotBlank() }.joinToString(" ")
+                fun finish(value: String) {
+                    if (!eof.get()) result.completeExceptionally(IllegalStateException("Android STT завершил сеанс до конца записи"))
+                    else if (value.isBlank()) result.completeExceptionally(IllegalStateException("Android STT не распознал речь"))
+                    else result.complete(value)
                 }
-                trace("Android on-device recognition requested; samples=${pcm.samples}")
-                val descriptors = ParcelFileDescriptor.createPipe()
-                val readSide = descriptors[0]
-                val writeSide = descriptors[1]
-                var recognizer: SpeechRecognizer? = null
                 try {
-                    val result = coroutineScope {
+                    // A nonblocking pipe avoids a stuck writer if a vendor ignores EXTRA_AUDIO_SOURCE.
+                    val fd = writeSide.fileDescriptor
+                    Os.fcntlInt(fd, OsConstants.F_SETFL, Os.fcntlInt(fd, OsConstants.F_GETFL, 0) or OsConstants.O_NONBLOCK)
+                    val recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                    engine = recognizer
+                    recognizer.setRecognitionListener(object : RecognitionListener {
+                        override fun onReadyForSpeech(params: Bundle?) { trace("Android service ready") }
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(rmsdB: Float) {}
+                        override fun onBufferReceived(buffer: ByteArray?) {}
+                        override fun onEndOfSpeech() {}
+                        override fun onEvent(eventType: Int, params: Bundle?) {}
+                        override fun onError(error: Int) {
+                            result.completeExceptionally(IllegalStateException("Android speech service: code=" + error))
+                        }
+                        override fun onPartialResults(partialResults: Bundle?) {
+                            if (!result.isCompleted) partial(joined(extract(partialResults)))
+                        }
+                        override fun onSegmentResults(segmentResults: Bundle) {
+                            if (result.isCompleted) return
+                            val text = extract(segmentResults)
+                            if (text.isNotBlank()) segments.add(text)
+                            partial(joined())
+                        }
+                        override fun onEndOfSegmentedSession() { finish(joined()) }
+                        override fun onResults(results: Bundle?) {
+                            // Non-segmented providers return a complete utterance; segmented
+                            // providers may emit the final segment instead of a separate end event.
+                            val tail = extract(results)
+                            val committed = joined()
+                            finish(if (segments.isEmpty() || tail.startsWith(committed)) tail
+                                else if (tail == segments.lastOrNull()) committed else joined(tail))
+                        }
+                    })
+                    recognizer.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
+                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readSide)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16_000)
+                        putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+                    })
+                    // The Intent owns a duplicated descriptor in the service. Keeping our read end
+                    // until cleanup is safe because writes are nonblocking and cancellable.
+                    coroutineScope {
                         val writer = launch(Dispatchers.IO) {
                             try {
-                                FileOutputStream(writeSide.fileDescriptor).use { output ->
-                                    output.write(wav, pcm.offset, pcm.samples * 2)
-                                    output.flush()
-                                }
-                                trace("Android PCM file sent")
-                            } catch (e: Exception) {
-                                trace("Android PCM writer stopped: ${e.javaClass.simpleName}")
-                            } finally {
-                                runCatching { writeSide.close() }
-                            }
-                        }
-                        val recognized = try {
-                            suspendCancellableCoroutine<String> { continuation ->
-                                try {
-                                    val engine = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-                                    recognizer = engine
-                                    engine.setRecognitionListener(object : RecognitionListener {
-                                        override fun onReadyForSpeech(params: Bundle?) { trace("Android service ready") }
-                                        override fun onBeginningOfSpeech() { trace("Android speech beginning") }
-                                        override fun onRmsChanged(rmsdB: Float) {}
-                                        override fun onBufferReceived(buffer: ByteArray?) {}
-                                        override fun onEndOfSpeech() { trace("Android speech ended") }
-                                        override fun onError(error: Int) {
-                                            if (continuation.isActive) continuation.resumeWithException(
-                                                IllegalStateException("Android speech service failed: code=$error. " +
-                                                    "Сервис мог не поддержать внешний PCM; выбери Whisper."))
+                                for (bytes in input) {
+                                    var at = 0
+                                    while (at < bytes.size) {
+                                        ensureActive()
+                                        val n = try { Os.write(fd, bytes, at, bytes.size - at) }
+                                        catch (e: ErrnoException) {
+                                            if (e.errno == OsConstants.EAGAIN || e.errno == OsConstants.EINTR) 0 else throw e
                                         }
-                                        override fun onResults(results: Bundle?) { finish(results) }
-                                        override fun onPartialResults(partialResults: Bundle?) {}
-                                        override fun onEvent(eventType: Int, params: Bundle?) {}
-                                        override fun onSegmentResults(segmentResults: Bundle) { finish(segmentResults) }
-                                        override fun onEndOfSegmentedSession() {}
-                                        private fun finish(result: Bundle?) {
-                                            val text = result?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                                                ?.firstOrNull().orEmpty().trim()
-                                            if (continuation.isActive) {
-                                                if (text.isNotEmpty()) continuation.resume(text)
-                                                else continuation.resumeWithException(IllegalStateException(
-                                                    "Системный Android-декодер не распознал речь из WAV"))
-                                            }
-                                        }
-                                    })
-                                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU")
-                                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readSide)
-                                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-                                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-                                        putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16_000)
-                                        putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+                                        if (n == 0) delay(8) else at += n
                                     }
-                                    engine.startListening(intent)
-                                    trace("Android service started with stick PCM")
-                                } catch (e: Exception) {
-                                    if (continuation.isActive) continuation.resumeWithException(e)
                                 }
-                            }
-                        } finally {
-                            runCatching { writeSide.close() }
-                            writer.cancel()
+                                eof.set(true)
+                                trace("Android PCM input closed")
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { result.completeExceptionally(e) }
+                            finally { runCatching { writeSide.close() } }
                         }
-                        recognized
+                        try { result.await() } finally { writer.cancel() }
                     }
-                    trace("Android transcription finished chars=${result.length}")
-                    result
                 } finally {
-                    recognizer?.cancel()
-                    recognizer?.destroy()
+                    runCatching { engine?.cancel() }
+                    runCatching { engine?.destroy() }
                     runCatching { readSide.close() }
                     runCatching { writeSide.close() }
                 }

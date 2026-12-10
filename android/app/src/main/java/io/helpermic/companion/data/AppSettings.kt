@@ -19,6 +19,8 @@ data class AppSettings(
     val sttApiKey: String = "",
     val sttModel: String = "whisper-1",
     val paired: Boolean = false,
+    val liveSpeech: Boolean = true,
+    val liveAi: Boolean = true,
 )
 
 enum class JobStatus(val wire: String, val label: String) {

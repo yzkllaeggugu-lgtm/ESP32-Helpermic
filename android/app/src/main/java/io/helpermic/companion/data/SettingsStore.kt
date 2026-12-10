@@ -56,6 +56,8 @@ internal class SettingsStore(context: Context) {
             put("sttApiKey", settings.sttApiKey)
             put("sttModel", settings.sttModel)
             put("paired", settings.paired)
+            put("liveSpeech", settings.liveSpeech)
+            put("liveAi", settings.liveAi)
         }
         check(preferences.edit().putString("payload", encrypt(json.toString())).commit()) {
             "Не удалось сохранить настройки телефона"
@@ -87,6 +89,8 @@ internal class SettingsStore(context: Context) {
         sttApiKey = json.optString("sttApiKey"),
         sttModel = json.optString("sttModel", "whisper-1"),
         paired = json.optBoolean("paired", false),
+        liveSpeech = json.optBoolean("liveSpeech", true),
+        liveAi = json.optBoolean("liveAi", true),
     )
 
     private fun key(): SecretKey {
