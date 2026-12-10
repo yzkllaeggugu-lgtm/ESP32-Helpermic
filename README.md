@@ -1,3 +1,7 @@
+# HelperMic 0.7.0 — Live Engine (experimental)
+
+Install both BIN and APK. Android 13+: select System Android in Speech, enable Live Speech and save. Live AI in API enables SSE. PCM is sent in 8192-byte chunks; original recording retained on stick. A failed preview before FINISH falls back to WAV; FINISH is idempotent and never replays AI. Partial words animate with RGB565 fade, vertical motion and scrolling. Final response uses existing math layout. No phone microphone permission. Vendor STT external input and real Bluetooth latency require physical device testing. No new geometry/table engine in this release.
+
 # HelperMic 0.6.2 — Bluetooth stability and unit layout
 
 Firmware: keep the normal CPU clock (remove the experimental 80 MHz switch), keep adaptive backlight/refresh and Bluetooth-only mode. Maintain a health request even in menu screens, including when dark; never overlap recording or an active job. Keep inbox delivery deferred while browsing. Android: separate five-minute idle wait from 90-second partial-frame processing deadline; connected badge follows the authenticated RFCOMM connection instead of a 25-second last-request window. Handshake deadlines extended. Firmware: merge adjacent Cyrillic/Latin length and area/volume units with inline superscripts and punctuation before wrapping. Regression tests cover the reported split unit and menu polling. Actual radio drop cause and endurance still need a device test. Update both APK and BIN; use app-only flash at 0x10000 without erase-all to keep the pairing.

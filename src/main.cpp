@@ -14,13 +14,14 @@ extern "C" bool btInUse() { return true; }
 #include "BluetoothLink.h"
 #include "MathLayout.h"
 #include "HudRenderer.h"
+#include "LiveText.h"
 #include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 
-constexpr char VERSION[] = "0.6.2";
+constexpr char VERSION[] = "0.7.0";
 // Buffer two blocks ahead: the previous 320-sample capture loop emptied
 // M5Unified's recording queue every 20 ms, repeatedly resetting its filters.
 constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 1024, HEADROOM = 1024;
@@ -64,6 +65,11 @@ float level = 0;
 // offsets; its release callback runs on the M5Unified capture task.
 std::atomic<size_t> captureCompleted{0}, captureReserved{0};
 std::atomic<bool> captureEnabled{false}, captureFailed{false};
+std::atomic<bool> liveEnded{false}, liveAborted{false};
+std::atomic<size_t> liveFinalSamples{0};
+bool liveRecording=false, phoneLiveSpeech=false;
+String livePreview;
+hm::LiveText liveText;
 
 void onMicrophoneBlock(void *, void *data, size_t samples) {
   // Library invokes us after releasing the filled buffer. Maintain a second
@@ -84,13 +90,14 @@ std::vector<String> lines;
 std::vector<uint8_t> lineStyles;
 size_t topLine = 0, visibleResultEnd = 0;
 
-enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording, BluetoothHello, NotesList, NoteDetail, ChatsList, ChatAction };
+enum class JobKind : uint8_t { LiveRecording, Health, Inbox, Acknowledge, Recording, BluetoothHello, NotesList, NoteDetail, ChatsList, ChatAction };
 enum class JobStage : uint8_t { Connecting, Uploading, Queued, Transcribing, Thinking };
 struct WorkerState {
   bool active = false, finished = false, success = false, ready = false;
   JobKind kind = JobKind::Health;
   JobStage stage = JobStage::Connecting;
-  String result, heading, identifier;
+  String result, heading, identifier, preview;
+  bool liveCapable=false;
   uint32_t generation = 0;
   bool saveBluetooth = false, saveComplete = false, saveSuccess = false;
 } worker;
@@ -218,6 +225,30 @@ String fitLabel(String label, int width) {
   }
   return label;
 }
+void drawLiveText(uint32_t now,bool speech) {
+  const int top=speech?76:43,bottom=113,rows=speech?2:5;
+  ui.fillRoundRect(8,top-4,224,bottom-top+4,4,hm::Panel);
+  ui.drawRoundRect(8,top-4,224,bottom-top+4,4,hm::rgb(40,72,92));
+  selectBodyFont();
+  liveText.layout(212,[](const std::string& v){return ui.textWidth(v.c_str());});
+  liveText.advance(now,rows);
+  ui.setClipRect(12,top,216,bottom-top);
+  for(const auto& token:liveText.tokens) {
+    const float y=top+token.row*14-liveText.scroll;
+    if(y<top-16||y>bottom)continue;
+    const float age=hm::ease(hm::elapsed(now,token.born,340));
+    const float hot=1-hm::ease(hm::elapsed(now,token.born,900));
+    const uint16_t ink=hm::blend(hm::Panel,hm::blend(TFT_WHITE,UI_BLUE,hot),age);
+    ui.setTextColor(ink);
+    ui.setCursor(14+token.x,int(y+5*(1-age)));ui.print(token.text.c_str());
+  }
+  if(!liveText.tokens.empty()){
+    const auto& t=liveText.tokens.back();const int x=std::min(226,14+t.x+ui.textWidth(t.text.c_str()));
+    const int y=top+t.row*14-int(liveText.scroll);
+    if((now/380)%2==0)ui.fillRect(x,y+1,1,11,UI_BLUE);
+  }
+  ui.clearClipRect();
+}
 void renderBase(uint32_t now) {
   header();
   const auto bt=bluetooth.snapshot();
@@ -235,6 +266,18 @@ void renderBase(uint32_t now) {
     if(bt.error){ui.setCursor(72,93);ui.printf("BT 0x%04X %s",unsigned(bt.error),bt.errorStep);}
     else if(!bluetoothError.isEmpty())hm::text(ui,bluetoothError.substring(0,26).c_str(),72,93,UI_RED);
     footer("B: back   M5: confirm code");
+  } else if(recording && liveRecording) {
+    ui.fillCircle(14,32,3,UI_RED);
+    hm::text(ui,"LIVE RECORDING",23,28,UI_RED);
+    char sec[16];snprintf(sec,sizeof(sec),"%.1fs",double(used)/RATE);
+    hm::text(ui,sec,202,28,MUTED);
+    for(int i=0;i<42;++i){
+      const int h=3+int(level*(.25f+.75f*std::fabs(std::sin(i*.65f+now*.005f))));
+      ui.fillRoundRect(12+i*5,55-h/2,3,h,1,UI_BLUE);
+    }
+    drawLiveText(now,true);
+    if(liveText.tokens.empty())hm::text(ui,"Waiting for speech...",120,88,MUTED,true);
+    footer("Release M5 to send");
   } else if(recording) {
       const uint16_t accent=UI_RED;
       ui.fillCircle(15,35,4,accent);ui.setTextColor(TFT_WHITE);ui.setCursor(25,31);ui.print(title);
@@ -249,6 +292,13 @@ void renderBase(uint32_t now) {
       if (w > 0) ui.fillRoundRect(10, 103, w, 5, 2, accent);
       footer("Release M5 to send");
 
+  } else if(busy && title=="THINKING" && !livePreview.isEmpty()) {
+    const float p=hm::ease(hm::elapsed(now,liveText.firstAt,650));
+    hm::text(ui,"AI GENERATING",10,29,UI_GREEN);
+    hm::text(ui,"LIVE",204,29,UI_BLUE);
+    drawLiveText(now,false);
+    if(p<1)ui.drawCircle(120,72,8+int(100*p),hm::fade(UI_BLUE,std::sin(3.14159265f*p)*.5f));
+    footer("Streaming answer...");
   } else if(busy) {
     hm::Stage stage=hm::Send;
     if(title=="TRANSCRIBING")stage=hm::Wave;
@@ -634,6 +684,17 @@ bool bluetoothRoute(const String &path, const char *method, const String &conten
         (path.startsWith("/v1/jobs/") && bluetoothHexId(path.substring(9)));
   if (strcmp(method, "POST")) return false;
   if (path == "/v1/jobs") return contentType == "audio/wav" && count >= 44 && count <= helpermicbt::RequestBodyMax;
+  if(path=="/v1/live/start")return count==0&&contentType.isEmpty();
+  if(path.startsWith("/v1/live/")&&path.length()>42&&bluetoothHexId(path.substring(9,41))&&path[41]=='/'){
+    String action=path.substring(42);
+    if(action=="cancel")return count==0&&contentType.isEmpty();
+    const bool chunk=action.startsWith("chunk/"),finish=action.startsWith("finish/");
+    if(!chunk&&!finish)return false;
+    String n=action.substring(chunk?6:7);
+    if(!n.length()||n.length()>6)return false;
+    for(size_t i=0;i<n.length();++i)if(n[i]<'0'||n[i]>'9')return false;
+    return chunk?contentType=="audio/pcm"&&count>=2&&count<=8192&&count%2==0:count==0&&contentType.isEmpty();
+  }
   if (count != 0 || !contentType.isEmpty()) return false;
   if (path == "/v1/chats/new" || path == "/v1/chats/resume" || path == "/v1/chats/quick") return true;
   if (path.startsWith("/v1/chats/") && path.endsWith("/select") &&
@@ -658,7 +719,7 @@ bool requestBluetooth(const String &path, const char *method, const String &cont
   const uint32_t id = bluetooth.beginRequest(generation);
   if (!id) { detail = "Bluetooth session must reconnect"; bluetooth.disconnect(generation); return false; }
   const uint32_t started = millis();
-  constexpr uint32_t timeout = 90000;
+  const uint32_t timeout = path.startsWith("/v1/live/") ? 5000 : 90000;
   JsonDocument header;
   header["v"] = 1; header["type"] = "request"; header["id"] = id;
   header["method"] = method; header["path"] = path; header["content_type"] = contentType; header["length"] = count;
@@ -765,23 +826,15 @@ bool validJobId(const String &id) {
   }
   return true;
 }
-void performPhoneRecording() {
-  setStage(JobStage::Uploading);
-  String response, detail; int status = 0;
-  uint8_t *body = storage + HEADROOM - 44; wav(body, used * 2);
-  // The POST is deliberately never retried automatically: it could create a
-  // duplicate paid AI request if the original response was lost.
-  if (!requestBluetooth("/v1/jobs", "POST", "audio/wav", body, used * 2 + 44, response, detail, status)) {
-    finishWorker(false, "PHONE ERROR", detail); return;
-  }
-  JsonDocument doc;
-  if (status != 202 || deserializeJson(doc, response)) { finishWorker(false, "PHONE ERROR", "Invalid job acknowledgement"); return; }
-  const String id = doc["id"] | "";
-  if (!validJobId(id)) { finishWorker(false, "PHONE ERROR", "Invalid job ID"); return; }
+void publishPreview(const String& value) {
+  xSemaphoreTake(workerMutex,portMAX_DELAY);worker.preview=value;xSemaphoreGive(workerMutex);
+}
+void pollPhoneJob(const String& id) {
+  String response,detail;int status=0;JsonDocument doc;
   const String route = "/v1/jobs/" + id;
   const uint32_t started = millis(); int consecutiveErrors = 0;
   while (millis() - started < 300000 && !cancelWorker.load()) {
-    vTaskDelay(pdMS_TO_TICKS(1000)); response = ""; detail = ""; status = 0;
+    vTaskDelay(pdMS_TO_TICKS(250)); response = ""; detail = ""; status = 0;
     if (!requestBluetooth(route, "GET", "", nullptr, 0, response, detail, status)) {
       if (cancelWorker.load()) break;
       // An accepted job survives a Bluetooth reconnect. Never replay the WAV.
@@ -807,10 +860,79 @@ void performPhoneRecording() {
     }
     if (state == "queued") setStage(JobStage::Queued);
     else if (state == "transcribing") setStage(JobStage::Transcribing);
-    else if (state == "thinking") setStage(JobStage::Thinking);
+    else if (state == "thinking") { setStage(JobStage::Thinking); publishPreview(String(doc["answer"] | "")); }
     else { finishWorker(false, "PHONE ERROR", "Unknown job state. Update both app and firmware."); return; }
   }
   finishWorker(false, cancelWorker.load() ? "CANCELLED" : "TIMEOUT", cancelWorker.load() ? "Cancelled on stick. Check history in the app." : "Phone processing exceeded 5 minutes. Check the app.");
+}
+void performPhoneRecording() {
+  setStage(JobStage::Uploading);
+  String response, detail; int status = 0;
+  uint8_t *body = storage + HEADROOM - 44; wav(body, used * 2);
+  // The POST is deliberately never retried automatically: it could create a
+  // duplicate paid AI request if the original response was lost.
+  if (!requestBluetooth("/v1/jobs", "POST", "audio/wav", body, used * 2 + 44, response, detail, status)) {
+    finishWorker(false, "PHONE ERROR", detail); return;
+  }
+  JsonDocument doc;
+  if (status != 202 || deserializeJson(doc, response)) { finishWorker(false, "PHONE ERROR", "Invalid job acknowledgement"); return; }
+  const String id = doc["id"] | "";
+  if (!validJobId(id)) { finishWorker(false, "PHONE ERROR", "Invalid job ID"); return; }
+  pollPhoneJob(id);
+}
+void performLiveRecording() {
+  String response,detail,id;int status=0;JsonDocument doc;
+  bool streaming=requestBluetooth("/v1/live/start","POST","",nullptr,0,response,detail,status)
+    && status==201&&!deserializeJson(doc,response);
+  if(streaming){id=String(doc["id"]|"");streaming=bluetoothHexId(id);}
+  size_t sent=0;
+  while(!liveEnded.load(std::memory_order_acquire)&&!cancelWorker.load()) {
+    const size_t available=captureCompleted.load(std::memory_order_acquire)*2;
+    if(streaming&&available>=sent+8192){
+      response="";detail="";status=0;doc.clear();
+      streaming=requestBluetooth("/v1/live/"+id+"/chunk/"+String(sent),"POST","audio/pcm",
+        reinterpret_cast<uint8_t*>(audio)+sent,8192,response,detail,status)
+        && !deserializeJson(doc,response) && doc["received"].as<size_t>()==sent+8192;
+      if(streaming){sent+=8192;publishPreview(String(doc["partial"]|""));}
+    } else vTaskDelay(pdMS_TO_TICKS(15));
+  }
+  if(cancelWorker.load()||liveAborted.load()){
+    if(id.length()&&phoneLinkReady())requestBluetooth("/v1/live/"+id+"/cancel","POST","",nullptr,0,response,detail,status);
+    finishWorker(false,"RECORDING ERROR","Recording stopped or too short.");return;
+  }
+  const size_t total=liveFinalSamples.load(std::memory_order_acquire)*2;
+  setStage(JobStage::Uploading);
+  while(streaming&&sent<total&&!cancelWorker.load()){
+    const size_t count=std::min(size_t(8192),total-sent);
+    response="";detail="";status=0;doc.clear();
+    streaming=requestBluetooth("/v1/live/"+id+"/chunk/"+String(sent),"POST","audio/pcm",
+        reinterpret_cast<uint8_t*>(audio)+sent,count,response,detail,status)
+        &&!deserializeJson(doc,response)&&doc["received"].as<size_t>()==sent+count;
+    if(streaming)sent+=count;
+  }
+  if(cancelWorker.load()){finishWorker(false,"CANCELLED","Cancelled.");return;}
+  if(!streaming){
+    publishPreview("");
+    // No FINISH was sent, so a full WAV cannot duplicate an AI job.
+    const uint32_t start=millis();
+    while(!bluetooth.snapshot().connected&&millis()-start<20000&&!cancelWorker.load())vTaskDelay(pdMS_TO_TICKS(100));
+    if(cancelWorker.load()){finishWorker(false,"CANCELLED","Cancelled.");return;}
+    performPhoneRecording();return;
+  }
+  publishPreview("");setStage(JobStage::Transcribing);
+  const String route="/v1/live/"+id+"/finish/"+String(total);
+  const uint32_t start=millis();
+  // FINISH is idempotent by session ID. Never fall back to a second WAV after it.
+  while(millis()-start<25000&&!cancelWorker.load()){
+    response="";detail="";status=0;doc.clear();
+    if(requestBluetooth(route,"POST","",nullptr,0,response,detail,status)
+       &&status==202&&!deserializeJson(doc,response)&&String(doc["id"]|"")==id){
+      pollPhoneJob(id);return;
+    }
+    if(status>=400&&status<500){finishWorker(false,"PHONE ERROR",detail);return;}
+    vTaskDelay(pdMS_TO_TICKS(300));
+  }
+  finishWorker(false,"PHONE ERROR","Live finish unconfirmed. Check phone history.");
 }
 void performChatsList() {
   String response, detail; int status = 0;
@@ -929,6 +1051,7 @@ void workerTask(void *) {
       bool ok = requestBluetooth("/v1/health", "GET", "", nullptr, 0, response, detail, status);
       JsonDocument doc;
       if (ok) ok = !deserializeJson(doc, response) && doc["protocol"].as<int>() == 1;
+      xSemaphoreTake(workerMutex,portMAX_DELAY);worker.liveCapable=ok&&(doc["liveSpeech"]|false);xSemaphoreGive(workerMutex);
       finishWorker(ok, "", ok ? String(doc["chatTitle"] | "") : String(""), ok && (doc["ready"] | false));
     } else if (kind == JobKind::NotesList) performNotesList();
     else if (kind == JobKind::NoteDetail) performNoteDetail(id);
@@ -937,6 +1060,7 @@ void workerTask(void *) {
     else if (kind == JobKind::Inbox) performInbox();
     else if (kind == JobKind::Acknowledge) performAcknowledgement(id);
     else if (kind == JobKind::Recording) performPhoneRecording();
+    else if (kind == JobKind::LiveRecording) performLiveRecording();
   }
   vTaskDelete(nullptr);
 }
@@ -947,6 +1071,7 @@ void startWorker(JobKind kind, const String &id = "") {
   cancelWorker.store(false);
   xSemaphoreTake(workerMutex, portMAX_DELAY);
   worker.active = true; worker.finished = false; worker.success = false; worker.ready = false;
+  worker.preview="";worker.liveCapable=false;
   worker.kind = kind; worker.stage = JobStage::Uploading; worker.result = ""; worker.heading = ""; worker.identifier = id;
   worker.generation = bluetooth.snapshot().generation;
   worker.saveBluetooth = worker.saveComplete = worker.saveSuccess = false;
@@ -1029,6 +1154,8 @@ void serviceWorker() {
   if (!worker.active) { xSemaphoreGive(workerMutex); return; }
   finished = worker.finished; kind = worker.kind; stage = worker.stage;
   success = worker.success; ready = worker.ready;
+  const bool capable=worker.liveCapable;
+  const String preview=worker.preview;
   const bool saveBluetooth = !finished && kind == JobKind::BluetoothHello && worker.saveBluetooth;
   const uint32_t generation = worker.generation;
   if (saveBluetooth) { id = worker.identifier; worker.saveBluetooth = false; }
@@ -1053,7 +1180,8 @@ void serviceWorker() {
     xSemaphoreGive(workerMutex);
   }
   if (!finished) {
-    if (kind == JobKind::Recording && !pendingSetup) {
+    if ((kind==JobKind::Recording||kind==JobKind::LiveRecording)&&preview!=livePreview){livePreview=preview;liveText.update(preview.c_str(),millis());}
+    if ((kind == JobKind::Recording||kind==JobKind::LiveRecording) && !recording && !pendingSetup) {
       switch (stage) {
         case JobStage::Connecting: title = "CONNECTING"; message = "Waiting for Bluetooth..."; break;
         case JobStage::Uploading: title = "SENDING VOICE"; message = "Sending to phone..."; break;
@@ -1082,7 +1210,7 @@ void serviceWorker() {
     if (!recording) draw();
     return;
   }
-  if (kind == JobKind::Recording) { showResult(heading, result); return; }
+  if (kind == JobKind::Recording||kind==JobKind::LiveRecording) { liveRecording=false;livePreview="";liveText.reset(); showResult(heading, result); return; }
   if (kind == JobKind::ChatsList) {
     chatsLoading = false;
     if (!chatsMenu) return;
@@ -1150,7 +1278,7 @@ void serviceWorker() {
     return;
   }
   const bool healthChanged=kind==JobKind::Health&&(phoneOnline!=success||phoneReady!=ready||(success&&activeChatTitle!=result));
-  if (kind == JobKind::Health) { phoneOnline = success; phoneReady = ready; if (success) activeChatTitle = result; }
+  if (kind == JobKind::Health) { phoneOnline = success; phoneReady = ready; phoneLiveSpeech=capable; if (success) activeChatTitle = result; }
   if (pendingNotesMenu && !pendingSetup && !recording) {
     pendingNotesMenu = false;
     openNotesMenu(true);
@@ -1179,6 +1307,12 @@ void sendRecording() {
   M5.Mic.setBufferReleaseCallback(nullptr, nullptr);
   used = captureCompleted.load(std::memory_order_acquire);
   level = 0;
+  if(liveRecording){
+    liveFinalSamples.store(used,std::memory_order_release);
+    liveAborted.store(used<RATE/4||captureFailed.load(),std::memory_order_release);
+    livePreview="";liveText.reset();working("TRANSCRIBING","Finishing live speech...");
+    liveEnded.store(true,std::memory_order_release);return;
+  }
   if (captureFailed.load(std::memory_order_acquire)) {
     error("Microphone buffer queue failed. Try recording again."); return;
   }
@@ -1222,7 +1356,11 @@ void beginRecording() {
     M5.Mic.setBufferReleaseCallback(nullptr, nullptr);
     error("Microphone could not start continuous recording."); return;
   }
-  recording = true; resultPage = false; title = "RECORDING"; draw();
+  livePreview="";liveText.reset();liveRecording=phoneLiveSpeech&&phoneLinkReady()&&!workerActive();
+  liveEnded.store(false);liveAborted.store(false);liveFinalSamples.store(0);
+  recording = true; resultPage = false; title = "RECORDING";
+  if(liveRecording)startWorker(JobKind::LiveRecording);
+  draw();
 }
 void setup() {
   auto cfg = M5.config(); cfg.internal_imu=false; M5.begin(cfg); M5.Display.setRotation(1);
@@ -1364,7 +1502,7 @@ void loop() {
       int peak=0;for(size_t i=used;i<ready;++i){const int v=abs(int(audio[i]));if(v>peak)peak=v;}
       used=ready;level=.65f*level+.35f*fminf(30.f,peak/350.f);
     }
-    if(millis()-lastDraw>=60)draw();delay(1);return;
+    if(millis()-lastDraw>=(liveRecording?33:60))draw();delay(1);return;
   }
   if(!busy&&aHeld&&M5.BtnA.isPressed()&&millis()-aStart>=350){aHeld=false;beginRecording();return;}
   if(notesViewing&&bHeld&&M5.BtnB.isPressed()&&millis()-bStart>=950) {
