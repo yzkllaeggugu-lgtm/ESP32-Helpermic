@@ -12,6 +12,7 @@ import android.speech.SpeechRecognizer
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import androidx.annotation.RequiresApi
 import io.helpermic.companion.core.WavValidator
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -34,8 +35,17 @@ class AndroidSpeechRecognizer(private val context: Context) {
 
     suspend fun stream(input: ReceiveChannel<ByteArray>, timeout: Long = 55_000,
         trace: (String) -> Unit = {}, partial: (String) -> Unit): String = lock.withLock {
-        check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) { "Android 13+ required for external PCM" }
-        withTimeout(timeout) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            throw IllegalStateException("Android 13+ required for external PCM")
+        }
+        streamExternalPcm(input, timeout, trace, partial)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private suspend fun streamExternalPcm(
+        input: ReceiveChannel<ByteArray>, timeout: Long,
+        trace: (String) -> Unit, partial: (String) -> Unit
+    ): String = withTimeout(timeout) {
             withContext(Dispatchers.Main.immediate) {
                 check(SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) { "Android STT недоступен. Выбери Whisper." }
                 val pipe = ParcelFileDescriptor.createPipe()
@@ -131,5 +141,4 @@ class AndroidSpeechRecognizer(private val context: Context) {
                 }
             }
         }
-    }
 }
