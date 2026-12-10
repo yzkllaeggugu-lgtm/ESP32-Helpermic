@@ -19,6 +19,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.helpermic.companion.core.RecordedAudio
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.content.Context
+import io.helpermic.companion.service.BackgroundConnectionPrefs
+import io.helpermic.companion.service.CompanionService
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -256,6 +260,8 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
     val modelReady = vm.models.isInstalled(settings.offlineModelId)
     var setupOpen by rememberSaveable(settings.paired) { mutableStateOf(!settings.paired) }
     var pairingCode by rememberSaveable { mutableStateOf("") }
+    var rebootStart by remember { mutableStateOf(BackgroundConnectionPrefs.bootEnabled(context)) }
+    var keepAwake by remember { mutableStateOf(BackgroundConnectionPrefs.keepCpuAwake(context)) }
     LazyColumn(contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 14.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
         item {
             Eyebrow("ТВОЙ ГОЛОС. ТВОЙ ПОМОЩНИК.")
@@ -290,6 +296,40 @@ private fun DeviceScreen(settings: AppSettings, bridge: BridgeState, operation: 
                     Spacer(Modifier.width(8.dp))
                     Text(if (bridge.running) "Остановить связь" else "Включить связь")
                 }
+            }
+        }
+        item {
+            SurfaceCard {
+                Text("Работа в фоне", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text("Для записи со стика при заблокированном экране связь должна оставаться включённой. После запуска в уведомлениях будет HelperMic · связь активна.",
+                    fontSize = 12.sp, color = Muted, lineHeight = 18.sp)
+                ToggleRow("Автозапуск после перезагрузки",
+                    "Включать соединение после перезапуска телефона, если оно работало до выключения",
+                    rebootStart) { enabled ->
+                    runCatching { BackgroundConnectionPrefs.setBootEnabled(context, enabled) }
+                        .onSuccess { rebootStart = enabled }
+                        .onFailure { vm.announce("Не удалось сохранить автозапуск") }
+                }
+                ToggleRow("Не давать процессору засыпать",
+                    "Поддерживать Bluetooth и распознавание при заблокированном экране. Увеличивает расход батареи.",
+                    keepAwake) { enabled ->
+                    runCatching {
+                        BackgroundConnectionPrefs.setKeepCpuAwake(context, enabled)
+                        if (bridge.running) context.startService(Intent(context, CompanionService::class.java)
+                            .setAction(CompanionService.ACTION_REFRESH_POWER))
+                    }.onSuccess { keepAwake = enabled }
+                     .onFailure { vm.announce("Не удалось обновить настройки энергосбережения") }
+                }
+                val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                val unrestricted = power.isIgnoringBatteryOptimizations(context.packageName)
+                Text(if (unrestricted) "Android: ограничение батареи снято"
+                    else "Android может остановить связь при заблокированном экране.",
+                    fontSize = 12.sp, color = if (unrestricted) Lime else Warm)
+                OutlinedButton(onClick = {
+                    openSettings(context, Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS, vm)
+                }, modifier = Modifier.fillMaxWidth()) { Text("Настроить батарею HelperMic") }
+                Text("На iQOO / OriginOS также разреши фоновую активность и автозапуск в системных настройках приложений. Принудительная остановка Android запрещает самовосстановление.",
+                    fontSize = 11.sp, color = Muted, lineHeight = 17.sp)
             }
         }
         if (bluetoothMode) item { NoticeCard("Стик → Bluetooth → телефон. API-запросы идут через сеть телефона, включая VPN. Точка доступа не нужна.", Icons.Rounded.Sensors, Lime) }

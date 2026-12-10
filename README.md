@@ -1,5 +1,16 @@
 # HelperMic 0.5.5
 
+## Android 0.5.6: Bluetooth/STT with phone locked or app off-screen
+
+The companion runs a foreground connected-device service with a visible, persistent notification. Once the user taps **Enable connection**, it now persists explicit user intent for system START_STICKY restarts, including process recreation after memory pressure. A partial CPU wake lock is maintained while the foreground link service is enabled (default ON, user can switch OFF) with 10-minute bounded acquisition renewed every 5 minutes. This can consume additional battery, but is intended to keep RFCOMM data and Android on-device recognition processing while the display is locked.
+
+The **Stick** tab's **Background operation** section provides **Start after reboot** (opt-in), **Keep CPU awake** and a shortcut to Android's battery optimization settings. On iQOO/OriginOS, users must additionally permit automatic launch/background activity and set battery mode to unrestricted. A BOOT_COMPLETED receiver only restores an explicitly enabled connection and only when auto-start is opted in. The notification's Stop action or the app's Stop button clears the active intent so the service is not unexpectedly resurrected.
+
+Android can still block a foreground service through OEM battery/task management, user force-stop, or restricted background-start policies. In particular, force-stop is not bypassed. Android system SpeechRecognizer support for an external PCM source while locked depends on the vendor's STT implementation. The app does not request microphone access from the phone and does not change the Bluetooth protocol, firmware, WDTT VPN configuration or speech models.
+
+Install APK 0.5.6 over 0.5.5. Keep firmware 0.5.4. Reopen HelperMic once, tap Enable connection, then grant requested runtime permissions. This preserves existing settings and model files with an APK signed using the same key.
+
+
 ## Firmware 0.5.4: gapless microphone capture (audio boundary repair)
 
 Two diagnostic WAV samples from the stick showed repeatable sudden amplitude jumps at nearly every 320-sample (20 ms) boundary. The actual spoken portions were far below the clipping threshold (about 4-17% peak), while large peaks appeared primarily at start/stop. The previous application called M5Unified `record(..., 320, 16000)`, waited for all capture slots to drain and then requested another 320-sample block. M5Unified 0.2.29 resets its oversampling/filter state when the queue drains, explaining the periodic audible clicking and missing continuity.

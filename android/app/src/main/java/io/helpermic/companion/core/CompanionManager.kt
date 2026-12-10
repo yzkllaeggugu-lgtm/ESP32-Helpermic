@@ -23,6 +23,7 @@ import io.helpermic.companion.net.DeviceProvisioner
 import io.helpermic.companion.net.OpenAiClient
 import io.helpermic.companion.net.bluetooth.BluetoothRfcommLink
 import io.helpermic.companion.service.CompanionService
+import io.helpermic.companion.service.BackgroundConnectionPrefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -137,14 +138,17 @@ class CompanionManager private constructor(context: Context) {
     }
     fun start() {
         try {
+            BackgroundConnectionPrefs.setConnectionRequested(app, true)
             _bridge.update { if (!it.running) it.copy(phase = "Запускаю связь…", error = null) else it }
             app.startForegroundService(Intent(app, CompanionService::class.java))
         } catch (e: Exception) {
+            BackgroundConnectionPrefs.setConnectionRequested(app, false)
             reportServiceError("Не удалось запустить связь: ${friendlyError(e)}")
         }
     }
 
     fun stop() {
+        BackgroundConnectionPrefs.setConnectionRequested(app, false)
         app.stopService(Intent(app, CompanionService::class.java))
         stopServer()
     }
