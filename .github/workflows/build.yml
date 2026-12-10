@@ -1,44 +1,11 @@
-name: Build HelperMic
+name: Build Audio Lab
 on:
   push:
+    branches: [audio-lab]
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: helpermic-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  firmware:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: actions/cache@v4
-        with:
-          path: ~/.platformio
-          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
-      - run: pip install platformio==6.1.18
-      - name: Verify Wi-Fi reconnect scenarios
-        run: python scripts/test_wifi_connection.py
-      - name: Verify continuous mic capture queue
-        run: python scripts/test_continuous_capture.py
-      - name: Verify native math layout and delimiter parsing
-        run: g++ -std=c++11 -Iinclude tests/math_layout_test.cpp -o /tmp/math_layout_test && /tmp/math_layout_test
-      - run: pio run
-      - name: Verify Arduino BT memory is retained before setup
-        run: python scripts/verify_bt_memory.py
-      - name: Verify Bluetooth protocol and shared Android fixtures
-        run: python scripts/test_bluetooth_protocol.py
-      - name: Package application and complete flash image
-        run: python scripts/package_firmware.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: HelperMic-0.6.0-firmware
-          if-no-files-found: error
-          path: dist/firmware/
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -54,23 +21,23 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Install pinned native toolchain
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
-      - name: Build APK and verify JVM tests and Android lint
+      - name: Build and verify
         working-directory: android
         run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
-      - name: Name APK
+      - name: Package APK
         run: |
           mkdir -p dist/android
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/HelperMic-0.6.0.apk
-          sha256sum dist/android/HelperMic-0.6.0.apk > dist/android/SHA256SUMS.txt
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/AudioLab-0.1.0.apk
+          sha256sum dist/android/AudioLab-0.1.0.apk > dist/android/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: HelperMic-0.6.0-android
+          name: AudioLab-0.1.0-android
           if-no-files-found: error
           path: dist/android/
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: HelperMic-0.6.0-checks
+          name: AudioLab-checks
           path: |
             android/app/build/reports/tests/testDebugUnitTest/
             android/app/build/reports/lint-results-debug.html

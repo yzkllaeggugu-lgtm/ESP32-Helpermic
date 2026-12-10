@@ -10,11 +10,11 @@ android {
     ndkVersion = "27.2.12479018"
 
     defaultConfig {
-        applicationId = "io.helpermic.companion"
+        applicationId = "io.helpermic.audiolab"
         minSdk = 29
         targetSdk = 35
-        versionCode = 60
-        versionName = "0.6.0"
+        versionCode = 1
+        versionName = "0.1.0"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild {
             cmake { cppFlags += "-std=c++17" }
