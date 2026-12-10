@@ -1,4 +1,9 @@
-# HelperMic 0.5.5
+# HelperMic 0.5.6
+
+## Firmware 0.5.6 — native 2-D math
+
+The result and note viewer now lays out common LaTeX formulas with stacked/nested fractions, superscripts and subscripts, indexed roots, geometry symbols, Greek letters, operators, reaction and equilibrium arrows, and basic `\ce{...}` chemical formulas. Math delimiters `$..., `$...$`, `\(...\)` and `\[...\]` are recognized; common bare math is also detected. Math gets its own variable-height row on the small screen. Wide expressions wrap at atom boundaries, and a single oversized expression is reduced in size or shown as source. Code fences and inline code are not interpreted as math. This is a bounded embedded math subset, not a full TeX engine: custom macros, complex environments and advanced typesetting are not guaranteed. The original source is preserved on the phone.
+
 
 ## Notes on phone and stick: Android 0.5.8 + firmware 0.5.5
 

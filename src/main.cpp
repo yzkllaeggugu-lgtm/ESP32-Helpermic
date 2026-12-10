@@ -16,6 +16,7 @@ extern "C" bool btInUse() { return true; }
 #include <WiFi.h>
 #include "WifiConnectionState.h"
 #include "BluetoothLink.h"
+#include "MathLayout.h"
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <atomic>
@@ -251,7 +252,7 @@ p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
 )PEM";
 // The phone protocol deliberately uses HTTP on the hotspot's private LAN.
 // TLS is still verified for the legacy direct-to-API mode.
-constexpr char VERSION[] = "0.5.5";
+constexpr char VERSION[] = "0.5.6";
 // Requested fixed phone-hotspot password. Public in repo and firmware.
 constexpr char HOTSPOT_PASSWORD[] = "987456654123";
 // Buffer two blocks ahead: the previous 320-sample capture loop emptied
@@ -322,7 +323,7 @@ void onMicrophoneBlock(void *, void *data, size_t samples) {
 
 std::vector<String> lines;
 std::vector<uint8_t> lineStyles;
-size_t topLine = 0;
+size_t topLine = 0, visibleResultEnd = 0;
 
 enum class JobKind : uint8_t { Health, Inbox, Acknowledge, Recording, BluetoothHello, Pairing, NotesList, NoteDetail };
 enum class JobStage : uint8_t { Connecting, Uploading, Queued, Transcribing, Thinking };
@@ -433,6 +434,22 @@ void footer(const char *label) {
   ui.setFont(&fonts::Font0); ui.setTextSize(1); ui.setTextColor(MUTED);
   ui.setCursor(10, 119); ui.print(label);
 }
+int measureMath(const std::string& text,int size) {
+  ui.setFont(&fonts::efontCN_12);
+  ui.setTextSize(size/12.0f,size/12.0f);
+  return ui.textWidth(text.c_str());
+}
+void paintMath(const stickmath::Box& box,int x,int baseline,uint16_t color) {
+  ui.setTextColor(color);
+  for(const auto& op:box.ops) {
+    if(op.line) ui.drawLine(x+op.x,baseline+op.y,x+op.x2,baseline+op.y2,color);
+    else {
+      ui.setTextSize(op.size/12.0f,op.size/12.0f);
+      ui.setCursor(x+op.x,baseline+op.y); ui.print(op.text.c_str());
+    }
+  }
+  ui.setTextSize(1);
+}
 void draw() {
   if (!uiReady) return;
   header();
@@ -526,13 +543,23 @@ void draw() {
     ui.setTextColor(MUTED); ui.setCursor(184, 29);
     ui.printf("%u/%u", unsigned(topLine + 1), unsigned(lines.size()));
     ui.setFont(&fonts::efontCN_12); ui.setTextSize(1); ui.setTextColor(TFT_WHITE);
-    for (size_t i = 0; i < 5 && topLine + i < lines.size(); ++i) {
-      const uint8_t style = topLine + i < lineStyles.size() ? lineStyles[topLine + i] : 0;
-      const int y = 42 + int(i) * 14;
-      if (style == 2 || style == 4) ui.fillRoundRect(7, y - 2, 226, 14, 3, style == 2 ? 0x2104 : 0x10A3);
-      ui.setTextColor(style == 1 ? UI_BLUE : style == 2 || style == 4 ? UI_GREEN : style == 3 ? MUTED : TFT_WHITE);
-      ui.setCursor(style == 2 || style == 4 ? 12 : 10, y);
-      ui.print(lines[topLine + i]);
+    int y = 42;
+    visibleResultEnd = topLine;
+    for (size_t i = topLine; i < lines.size(); ++i) {
+      const uint8_t style = i < lineStyles.size() ? lineStyles[i] : 0;
+      stickmath::Box math;
+      const bool formula = style == 4;
+      if (formula) math = stickmath::fit(lines[i].c_str(),measureMath,208,72);
+      const int h = formula && math.ok ? std::max(14,math.above+math.below+4) : 14;
+      if (y+h>116) break;
+      if (style == 2 || formula) ui.fillRoundRect(7,y-1,226,h,3,style==2?0x2104:0x10A3);
+      const uint16_t color=style==1?UI_BLUE:style==2||formula?UI_GREEN:style==3?MUTED:TFT_WHITE;
+      if (formula && math.ok) paintMath(math,12,y+2+math.above,color);
+      else {
+        ui.setTextSize(1); ui.setTextColor(color);
+        ui.setCursor(style==2||formula?12:10,y);ui.print(lines[i]);
+      }
+      y+=h;visibleResultEnd=i+1;
     }
     footer(notesViewing ? "M5 up  B down  Hold B: notes" : "M5 up / hold REC   B down");
   } else {
@@ -596,45 +623,6 @@ void draw() {
   }
   ui.pushSprite(0, 0); lastDraw = millis();
 }
-// ESP32 renders a compact, dependency-free version of Markdown and LaTeX.
-// The original answer remains available in the Android companion app.
-String compactMath(String value) {
-  value.replace("\\left", ""); value.replace("\\right", "");
-  static const char *names[][2] = {
-    {"\\times", "×"}, {"\\cdot", "·"}, {"\\pm", "±"}, {"\\neq", "≠"},
-    {"\\leq", "≤"}, {"\\geq", "≥"}, {"\\le", "≤"}, {"\\ge", "≥"},
-    {"\\infty", "∞"}, {"\\pi", "π"}, {"\\alpha", "α"}, {"\\beta", "β"},
-    {"\\gamma", "γ"}, {"\\theta", "θ"}, {"\\lambda", "λ"},
-    {"\\Delta", "Δ"}, {"\\sum", "Σ"}, {"\\int", "∫"},
-    {"\\rightarrow", "→"}, {"\\to", "→"}, {"\\approx", "≈"},
-    {"\\quad", " "}, {"\\,", " "}, {"\\;", " "}, {"\\%", "%"},
-    {"\\text", ""}, {"\\mathrm", ""}
-  };
-  for (const auto &item : names) value.replace(item[0], item[1]);
-  // One level of fractions and square roots; complex math falls back to text.
-  for (int pass = 0; pass < 12; ++pass) {
-    int pos = value.indexOf("\\frac{");
-    if (pos < 0) break;
-    int a = value.indexOf('}', pos + 6);
-    if (a < 0 || a + 1 >= int(value.length()) || value[a + 1] != '{') break;
-    int b = value.indexOf('}', a + 2);
-    if (b < 0) break;
-    value = value.substring(0, pos) + "(" + value.substring(pos + 6, a)
-      + ")/(" + value.substring(a + 2, b) + ")" + value.substring(b + 1);
-  }
-  for (int pass = 0; pass < 12; ++pass) {
-    int pos = value.indexOf("\\sqrt{");
-    if (pos < 0) break;
-    int end = value.indexOf('}', pos + 6);
-    if (end < 0) break;
-    value = value.substring(0, pos) + "√(" + value.substring(pos + 6, end) + ")" + value.substring(end + 1);
-  }
-  value.replace("\\(", ""); value.replace("\\)", "");
-  value.replace("\\[", ""); value.replace("\\]", "");
-  value.replace("$$", ""); value.replace("$", "");
-  value.replace("\\{", "{"); value.replace("\\}", "}");
-  return value;
-}
 String compactMarkdownLine(String text, uint8_t &kind, bool &fenced) {
   text.trim();
   if ((text.length() >= 3 && text[0] == char(96) && text[1] == char(96) && text[2] == char(96))
@@ -652,8 +640,6 @@ String compactMarkdownLine(String text, uint8_t &kind, bool &fenced) {
   } else if (text.startsWith("- ") || text.startsWith("* ") || text.startsWith("+ ")) {
     text = "• " + text.substring(2);
   }
-  if (text.startsWith("$$") || text.startsWith("\\[")) kind = 4;
-  text = compactMath(text);
   text.replace("**", ""); text.replace("__", ""); text.replace("~~", "");
   if (text.length() >= 2 && text[0] == char(96) && text[text.length()-1] == char(96)) {
     text.remove(0, 1); text.remove(text.length()-1); kind = 2;
@@ -668,7 +654,7 @@ String compactMarkdownLine(String text, uint8_t &kind, bool &fenced) {
 }
 void showResult(const String &name, const String &text) {
   recording = false; busy = false; resultPage = true; title = name;
-  lines.clear(); lineStyles.clear(); topLine = 0;
+  lines.clear(); lineStyles.clear(); topLine = 0; visibleResultEnd = 0;
   ui.setFont(&fonts::efontCN_12); ui.setTextSize(1);
   bool codeFence = false;
   auto addWrapped = [&](String content, uint8_t style) {
@@ -707,15 +693,38 @@ void showResult(const String &name, const String &text) {
   };
   String raw = text.substring(0, std::min(size_t(text.length()), size_t(notesViewing ? 9000 : 6000)));
   raw.replace("\r\n", "\n");
+  stickmath::Splitter splitter;
+  auto addPlain = [&](String segment) {
+    ui.setTextSize(1);
+    uint8_t style = 0;
+    segment = compactMarkdownLine(segment,style,codeFence);
+    addWrapped(segment,style);
+  };
+  auto addMath = [&](const std::string& source) {
+    for(const auto& row:stickmath::wrap(source,measureMath,208,72)) {
+      if(lines.size()>=500)break;
+      if(row.math) {lines.push_back(String(row.source.c_str()));lineStyles.push_back(4);}
+      else {ui.setTextSize(1);addWrapped(String(row.source.c_str()),2);}
+    }
+    ui.setTextSize(1);
+  };
   for (size_t from = 0; from < raw.length() && lines.size() < 500;) {
     int end = raw.indexOf('\n', from);
     if (end < 0) end = raw.length();
     String segment = raw.substring(from, size_t(end));
-    uint8_t style = 0;
-    segment = compactMarkdownLine(segment, style, codeFence);
-    addWrapped(segment, style);
+    String trimmed=segment;trimmed.trim();
+    if(codeFence || (!splitter.pending()&&(trimmed.startsWith("~~~") || (trimmed.length()>=3 && trimmed[0]==char(96)&&trimmed[1]==char(96)&&trimmed[2]==char(96)))))
+      addPlain(segment);
+    else {
+      for(const auto& span:splitter.line(segment.c_str())) {
+        if(lines.size()>=500)break;
+        if(span.math) addMath(span.text);
+        else addPlain(String(span.text.c_str()));
+      }
+    }
     from = size_t(end) + 1;
   }
+  if(splitter.pending())addPlain(String(splitter.finish().c_str()));
   if (lines.empty()) { lines.push_back("(empty)"); lineStyles.push_back(0); }
   draw();
 }
@@ -1879,7 +1888,7 @@ void loop() {
     lastShortM5 = now;
     if (resultPage && topLine) { --topLine; draw(); }
   }
-  if (M5.BtnB.wasReleased() && bHeld) { bHeld = false; if (resultPage && topLine + 5 < lines.size()) { ++topLine; draw(); } }
+  if (M5.BtnB.wasReleased() && bHeld) { bHeld = false; if (resultPage && visibleResultEnd < lines.size()) { ++topLine; draw(); } }
   if (!busy && !recording && !workerActive() && companionMode && phoneLinkReady()) {
     if (!bluetoothMode && !pairedWithPhone) {
       if (millis() - lastPairAttempt >= 7000) { lastPairAttempt = millis(); startWorker(JobKind::Pairing); }
