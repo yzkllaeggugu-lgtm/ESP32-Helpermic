@@ -1,4 +1,6 @@
 #include "RichMarkdown.h"
+#include "HybridText.h"
+#include "RichGlyphs.h"
 #include <cassert>
 using namespace richmd;
 int main(){
@@ -21,4 +23,18 @@ int main(){
  rows=wrap(Row{{"  a  b",Code}},60,m);assert(plain(rows[0])=="  a  b");
  rows=wrap(parse("ab**cd**ef"),24,m);assert(rows.size()==2&&plain(rows[0])=="abcd"&&plain(rows[1])=="ef");
  assert(preview("# Heading\n**word**")=="Heading\nword");
+ std::string merged;
+ assert(hybrid::inlineOnly("**жарить** \\(\\rightarrow\\) **жареный**",merged));
+ assert(plain(parse(merged))=="жарить → жареный");
+ assert(parse(merged)[0].style==Bold && parse(merged)[2].style==Bold);
+ assert(hybrid::inlineOnly("*жарить* → *жареный*",merged));
+ assert(plain(parse(merged))=="жарить → жареный");
+ assert(hybrid::inlineOnly("Площадь: 21,72 м\\(^2\\).",merged));
+ assert(merged=="Площадь: 21,72 м².");
+ assert(hybrid::inlineOnly("H₂SO₄ и x^5",merged)&&merged=="H₂SO₄ и x⁵");
+ assert(hybrid::inlineOnly("file_name",merged)&&merged=="file_name");
+ assert(!hybrid::inlineOnly("Ответ: \\(\\frac{a}{b}\\)",merged));
+ assert(!hybrid::inlineOnly("$x^2$",merged));
+ assert(richglyph::icon(0x2192)!=nullptr);
+ assert(richglyph::missing(0x1f600)=="[U+1F600]");
 }

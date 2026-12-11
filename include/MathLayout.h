@@ -223,7 +223,7 @@ class Splitter{
     std::string closing,buffer,opening;
 public:
     bool pending()const{return !closing.empty();}
-    std::vector<Span> line(const std::string&s){
+    std::vector<Span> line(const std::string&s,bool detectBare=true){
         std::vector<Span> out;size_t i=0,plain=0;bool found=false;int ticks=0;
         if(pending()){size_t e=closeAt(s,0,closing);if(e==std::string::npos){if(!buffer.empty())buffer+=' ';buffer+=s;return out;}if(!buffer.empty())buffer+=' ';buffer+=s.substr(0,e);if(!buffer.empty())out.push_back({buffer,true});i=plain=e+closing.size();closing.clear();buffer.clear();opening.clear();found=true;}
         for(;i<s.size();){
@@ -240,7 +240,7 @@ public:
             if(e==std::string::npos){opening=a;closing=b;buffer=s.substr(i+a.size());return out;}
             if(e>i+a.size())out.push_back({s.substr(i+a.size(),e-i-a.size()),true});i=plain=e+b.size();
         }
-        if(plain<s.size()||(!found&&s.empty())){auto t=s.substr(plain);out.push_back({t,!found&&bareMath(t)});}return out;
+        if(plain<s.size()||(!found&&s.empty())){auto t=s.substr(plain);out.push_back({t,!found&&detectBare&&bareMath(t)});}return out;
     }
     std::string finish(){auto r=opening+buffer;closing.clear();opening.clear();buffer.clear();return r;}
 };

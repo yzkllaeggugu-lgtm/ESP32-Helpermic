@@ -17,6 +17,7 @@ extern "C" bool btInUse() { return true; }
 #include "LiveText.h"
 #include "RichMarkdown.h"
 #include "RichGlyphs.h"
+#include "HybridText.h"
 #include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -621,6 +622,11 @@ void showResult(const String &name,const String &text) {
     const bool fenceMark=trimmed.startsWith("~~~")||(trimmed.length()>=3&&trimmed[0]==char(96)&&trimmed[1]==char(96)&&trimmed[2]==char(96));
     if(codeFence||(!splitter.pending()&&fenceMark))addPlain(segment);
     else{
+      std::string merged;
+      if(!splitter.pending()&&hybrid::inlineOnly(segment.c_str(),merged)){
+        addPlain(String(merged.c_str()));
+        from=size_t(end)+1;continue;
+      }
       auto spans=stickmath::displaySpans(splitter.line(segment.c_str()));
       // A matched Markdown delimiter must not become a math subscript
       // merely because bareMath sees e.g. "_word_" or a Unicode index.
