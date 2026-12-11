@@ -35,15 +35,7 @@ int main(){
  assert(hybrid::inlineOnly("file_name",merged)&&merged=="file_name");
  assert(!hybrid::inlineOnly("Ответ: \\(\\frac{a}{b}\\)",merged));
  assert(hybrid::inlineOnly("$x^2$",merged)&&merged=="x²");
- assert(!hybrid::inlineOnly(std::string(2,'
- assert(richglyph::icon(0x2192)!=nullptr);
- assert(richglyph::missing(0x1f600)=="[U+1F600]");
-}
-)+"x^2"+std::string(2,'
- assert(richglyph::icon(0x2192)!=nullptr);
- assert(richglyph::missing(0x1f600)=="[U+1F600]");
-}
-),merged));
+ assert(!hybrid::inlineOnly(std::string(2,char(36))+"x^2"+std::string(2,char(36)),merged));
  assert(richglyph::icon(0x2192)!=nullptr);
  assert(richglyph::missing(0x1f600)=="[U+1F600]");
 }
