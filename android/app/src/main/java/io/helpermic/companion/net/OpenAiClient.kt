@@ -40,7 +40,7 @@ internal class OpenAiClient {
     suspend fun chat(text: String, settings: AppSettings, history: List<ChatTurn> = emptyList(),
         customPrompt: String = "", onPreview: (String) -> Unit = {}): String {
         val system = "Отвечай по-русски, ясно и кратко. Поддерживаются Markdown: заголовки, " +
-            "жирный и курсив, списки, цитаты, ссылки, inline-код и блоки кода; " +
+            "жирный, курсив, <u>подчёркивание</u>, зачёркивание, списки, цитаты, ссылки, inline-код и блоки кода; " +
             "для математики используй LaTeX в \\(...\\) или \\[...\\]. " +
             "По возможности укладывайся в 1200 символов: ответ также виден на маленьком экране M5Stick."
         val messages = JSONArray().put(JSONObject().put("role", "system").put("content",

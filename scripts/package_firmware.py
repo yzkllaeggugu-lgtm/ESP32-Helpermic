@@ -44,7 +44,7 @@ assert full[0x1000] == 0xE9, "Missing ESP32 bootloader"
     "For an application-only update, leave erase-all OFF to preserve settings and pairing.\n"
     "Hold B for 2.5 seconds for Bluetooth pairing; compare the six-digit codes on both devices.\n"
     "Bluetooth numeric comparison: M5 accepts, B rejects. Compare the code on both devices.\n"
-    "Use HelperMic Android 0.7.0 over Bluetooth. Wi-Fi setup and direct API mode were removed from firmware 0.6.1.\n",
+    "Use HelperMic Android 0.7.1 over Bluetooth. Wi-Fi setup and direct API mode were removed from firmware 0.6.1.\n",
     encoding="utf-8",
 )
 print(f"Application: {len(app):,} bytes; complete flash: {len(full):,} bytes")

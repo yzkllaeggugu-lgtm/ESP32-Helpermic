@@ -23,6 +23,8 @@ jobs:
       - run: pip install platformio==6.1.18
       - name: Verify HUD motion and power policy
         run: g++ -std=c++11 -Wall -Wextra -Werror -Iinclude tests/hud_motion_test.cpp -o /tmp/hud_motion_test && /tmp/hud_motion_test
+      - name: Verify rich Markdown and Unicode wrapping
+        run: g++ -std=c++11 -Iinclude tests/rich_markdown_test.cpp -o /tmp/rich_markdown_test && /tmp/rich_markdown_test
       - name: Verify live text animations
         run: g++ -std=c++11 -Iinclude tests/live_text_test.cpp -o /tmp/live_text_test && /tmp/live_text_test
       - name: Verify continuous mic capture queue
@@ -38,7 +40,7 @@ jobs:
         run: python scripts/package_firmware.py
       - uses: actions/upload-artifact@v4
         with:
-          name: HelperMic-0.7.0-firmware
+          name: HelperMic-0.7.1-firmware
           if-no-files-found: error
           path: dist/firmware/
   android:
@@ -62,17 +64,17 @@ jobs:
       - name: Name APK
         run: |
           mkdir -p dist/android
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/HelperMic-0.7.0.apk
-          sha256sum dist/android/HelperMic-0.7.0.apk > dist/android/SHA256SUMS.txt
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/android/HelperMic-0.7.1.apk
+          sha256sum dist/android/HelperMic-0.7.1.apk > dist/android/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: HelperMic-0.7.0-android
+          name: HelperMic-0.7.1-android
           if-no-files-found: error
           path: dist/android/
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: HelperMic-0.7.0-checks
+          name: HelperMic-0.7.1-checks
           path: |
             android/app/build/reports/tests/testDebugUnitTest/
             android/app/build/reports/lint-results-debug.html

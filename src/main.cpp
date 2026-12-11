@@ -15,13 +15,15 @@ extern "C" bool btInUse() { return true; }
 #include "MathLayout.h"
 #include "HudRenderer.h"
 #include "LiveText.h"
+#include "RichMarkdown.h"
+#include "RichGlyphs.h"
 #include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 
-constexpr char VERSION[] = "0.7.0";
+constexpr char VERSION[] = "0.7.1";
 // Buffer two blocks ahead: the previous 320-sample capture loop emptied
 // M5Unified's recording queue every 20 ms, repeatedly resetting its filters.
 constexpr size_t RATE = 16000, LIMIT = RATE * 30, CHUNK = 1024, HEADROOM = 1024;
@@ -88,6 +90,7 @@ void onMicrophoneBlock(void *, void *data, size_t samples) {
 
 std::vector<String> lines;
 std::vector<uint8_t> lineStyles;
+std::vector<richmd::Row> richLines;
 size_t topLine = 0, visibleResultEnd = 0;
 
 enum class JobKind : uint8_t { LiveRecording, Health, Inbox, Acknowledge, Recording, BluetoothHello, NotesList, NoteDetail, ChatsList, ChatAction };
@@ -197,9 +200,109 @@ void selectBodyFont() {
   ui.setFont(&fonts::efontCN_12);
   ui.setTextSize(1);
 }
+// Use the pinned M5GFX efont variants, rather than faking emphasis with
+// asterisks. Lookup the glyph itself: textWidth alone cannot detect missing
+// glyphs, because the font returns a default advance for an absent codepoint.
+const lgfx::IFont* richFont(uint8_t flags,int size) {
+  if(size>=16)return &fonts::efontCN_16_b;
+  if((flags&(richmd::Bold|richmd::Italic))==(richmd::Bold|richmd::Italic))return &fonts::efontCN_12_bi;
+  if(flags&richmd::Bold)return &fonts::efontCN_12_b;
+  if(flags&richmd::Italic)return &fonts::efontCN_12_i;
+  return &fonts::efontCN_12;
+}
+enum GlyphMode:uint8_t { GlyphFont, GlyphNormal, GlyphIcon, GlyphScript, GlyphAccent, GlyphMissing, GlyphInvisible };
+struct GlyphMetric {
+  uint32_t cp=0xffffffff;
+  const lgfx::IFont* font=nullptr;
+  uint8_t size=0;
+  GlyphMode mode=GlyphMissing;
+  int width=0;
+};
+GlyphMetric glyphCache[192];
+GlyphMetric glyphMetric(uint32_t cp,uint8_t flags,int size) {
+  const lgfx::IFont* font=richFont(flags,size);
+  const size_t key=(cp*31u+size*7u+(flags&3)*19u)%192;
+  auto& cache=glyphCache[key];
+  if(cache.cp==cp&&cache.font==font&&cache.size==size)return cache;
+  GlyphMetric m; m.cp=cp;m.font=font;m.size=size;
+  auto fontWidth=[&](const lgfx::IFont* f,uint32_t code)->int{
+    if(code>65535)return -1;
+    lgfx::FontMetrics fm{};
+    f->getDefaultMetric(&fm);
+    if(!f->updateFontMetric(&fm,static_cast<uint16_t>(code)))return -1;
+    return std::max(1,int(fm.x_advance));
+  };
+  bool sub=false;
+  if(richglyph::invisible(cp)||cp=='\n'||cp=='\r'){m.mode=GlyphInvisible;m.width=0;}
+  else if(cp==0x0301||cp==0x0300||cp==0x0308){m.mode=GlyphAccent;m.width=0;}
+  else if(richglyph::script(cp,sub)){m.mode=GlyphScript;m.width=6;}
+  else {
+    const char* normalized=richglyph::normalized(cp);
+    const uint32_t lookup=normalized?uint32_t(normalized[0]):cp;
+    int w=fontWidth(font,lookup);
+    if(w>0){m.mode=GlyphFont;m.width=w;}
+    else if(font!=&fonts::efontCN_12&&size<16&&(w=fontWidth(&fonts::efontCN_12,lookup))>0){m.mode=GlyphNormal;m.width=w;}
+    else if(richglyph::icon(cp)){m.mode=GlyphIcon;m.width=size>=16?13:10;}
+    else if(size>=16&&(w=fontWidth(&fonts::efontCN_12,lookup))>0){m.mode=GlyphNormal;m.width=w;}
+    else {m.mode=GlyphMissing;m.width=6*richglyph::missing(cp).size();}
+  }
+  cache=m;return m;
+}
+int measureRich(const std::string& value,uint8_t flags,int size=12) {
+  int w=0;
+  for(size_t i=0;i<value.size();){
+    size_t n=richmd::bytes(value,i);const uint32_t cp=richmd::codepoint(value,i,n);
+    w+=glyphMetric(cp,flags,size).width;i+=n;
+  }
+  return w;
+}
+int paintRich(const std::string& value,uint8_t flags,int size,int x,int y,uint16_t color,bool decorations=true) {
+  const int begin=x,w=measureRich(value,flags,size);
+  if(decorations&&w>0){
+    if(flags&richmd::Code)ui.fillRect(x,y,w,12,hm::rgb(24,44,55));
+    else if(flags&richmd::Highlight)ui.fillRect(x,y,w,12,hm::rgb(70,54,22));
+    if(flags&richmd::Link)color=UI_BLUE;
+    else if(flags&richmd::Code)color=UI_GREEN;
+  }
+  ui.setTextSize(1);
+  int previous=x;
+  for(size_t i=0;i<value.size();){
+    const size_t n=richmd::bytes(value,i);
+    const uint32_t cp=richmd::codepoint(value,i,n);const auto m=glyphMetric(cp,flags,size);
+    if(m.mode==GlyphFont||m.mode==GlyphNormal){
+      ui.setFont(m.mode==GlyphFont?m.font:&fonts::efontCN_12);
+      ui.setTextColor(color);ui.setCursor(x,y+(m.mode==GlyphNormal&&size>=16?3:0));
+      const char* normalized=richglyph::normalized(cp);
+      if(normalized)ui.print(normalized);
+      else ui.print(value.substr(i,n).c_str());
+    }else if(m.mode==GlyphScript){
+      bool sub=false;char digit[2]={richglyph::script(cp,sub),0};
+      ui.setFont(&fonts::Font0);ui.setTextColor(color);
+      ui.setCursor(x,y+(sub?size-8:0));ui.print(digit);
+    }else if(m.mode==GlyphIcon){
+      const char* bitmap=richglyph::icon(cp);
+      const int dim=size>=16?12:9,dy=(size-dim)/2;
+      if(bitmap)for(int py=0;py<dim;++py)for(int px=0;px<dim;++px)
+        if(bitmap[(py*9/dim)*9+px*9/dim]=='#')ui.drawPixel(x+px,y+dy+py,color);
+    }else if(m.mode==GlyphMissing){
+      ui.setFont(&fonts::Font0);ui.setTextColor(color);ui.setCursor(x,y+(size-8)/2);
+      ui.print(richglyph::missing(cp).c_str());
+    }else if(m.mode==GlyphAccent&&x>previous){
+      int cx=(x+previous)/2;
+      if(cp==0x0308){ui.drawPixel(cx-1,y,color);ui.drawPixel(cx+1,y,color);}
+      else ui.drawLine(cx-1,y+(cp==0x0301?2:0),cx+1,y+(cp==0x0301?0:2),color);
+    }
+    if(m.width>0){previous=x;x+=m.width;}
+    i+=n;
+  }
+  if(decorations&&x>begin){
+    if(flags&richmd::Underline)ui.drawFastHLine(begin,y+12,x-begin,color);
+    if(flags&richmd::Strike)ui.drawFastHLine(begin,y+6,x-begin,color);
+  }
+  return x-begin;
+}
 int measureMath(const std::string& text,int size) {
-  selectMathFont(size);
-  return ui.textWidth(text.c_str());
+  return measureRich(text,0,size);
 }
 void paintMath(const stickmath::Box& box,int x,int baseline,uint16_t color) {
   ui.setTextColor(color);
@@ -210,9 +313,7 @@ void paintMath(const stickmath::Box& box,int x,int baseline,uint16_t color) {
       if(op.y==op.y2&&std::abs(op.x2-op.x)>=8)
         ui.drawLine(x+op.x,baseline+op.y+1,x+op.x2,baseline+op.y2+1,color);
     } else {
-      selectMathFont(op.size);
-      ui.setCursor(x+op.x,baseline+op.y);
-      ui.print(op.text.c_str());
+      paintRich(op.text,0,op.size,x+op.x,baseline+op.y,color,false);
     }
   }
   selectBodyFont();
@@ -230,7 +331,7 @@ void drawLiveText(uint32_t now,bool speech) {
   ui.fillRoundRect(8,top-4,224,bottom-top+4,4,hm::Panel);
   ui.drawRoundRect(8,top-4,224,bottom-top+4,4,hm::rgb(40,72,92));
   selectBodyFont();
-  liveText.layout(212,[](const std::string& v){return ui.textWidth(v.c_str());});
+  liveText.layout(212,[](const std::string& v){return measureRich(v,0);});
   liveText.advance(now,rows);
   ui.setClipRect(12,top,216,bottom-top);
   for(const auto& token:liveText.tokens) {
@@ -239,11 +340,10 @@ void drawLiveText(uint32_t now,bool speech) {
     const float age=hm::ease(hm::elapsed(now,token.born,340));
     const float hot=1-hm::ease(hm::elapsed(now,token.born,900));
     const uint16_t ink=hm::blend(hm::Panel,hm::blend(TFT_WHITE,UI_BLUE,hot),age);
-    ui.setTextColor(ink);
-    ui.setCursor(14+token.x,int(y+5*(1-age)));ui.print(token.text.c_str());
+    if(token.text!="\n")paintRich(token.text,0,12,14+token.x,int(y+5*(1-age)),ink,false);
   }
   if(!liveText.tokens.empty()){
-    const auto& t=liveText.tokens.back();const int x=std::min(226,14+t.x+ui.textWidth(t.text.c_str()));
+    const auto& t=liveText.tokens.back();const int x=std::min(226,14+t.x+measureRich(t.text,0));
     const int y=top+t.row*14-int(liveText.scroll);
     if((now/380)%2==0)ui.fillRect(x,y+1,1,11,UI_BLUE);
   }
@@ -328,8 +428,11 @@ void renderBase(uint32_t now) {
       const uint16_t color=formula?TFT_WHITE:style==1?UI_BLUE:style==2?UI_GREEN:style==3?MUTED:TFT_WHITE;
       if (formula && math.ok) paintMath(math,(240-math.w)/2,y+2+math.above,color);
       else {
-        selectBodyFont(); ui.setTextColor(color);
-        ui.setCursor(style==2||formula?12:10,y);ui.print(lines[i]);
+        int x=style==2||formula?12:10;
+        if(i<richLines.size()&&!richLines[i].empty()){
+          for(const auto& run:richLines[i])x+=paintRich(run.text,run.style,12,x,y,color);
+        }else paintRich(lines[i].c_str(),0,12,x,y,color,false);
+        selectBodyFont();
       }
       y+=h;visibleResultEnd=i+1;
     }
@@ -457,112 +560,82 @@ void draw() {
   }
   ui.pushSprite(0,0);lastDraw=millis();
 }
-String compactMarkdownLine(String text, uint8_t &kind, bool &fenced) {
-  text.trim();
-  if ((text.length() >= 3 && text[0] == char(96) && text[1] == char(96) && text[2] == char(96))
-     || text.startsWith("~~~")) {
-    fenced = !fenced; kind = 2; return fenced ? "CODE:" : "";
+// Block-level styling remains deliberately compact for the 240x135 LCD.
+// Inline styles are parsed into runs and wrapped by actual glyph widths.
+richmd::Row markdownLine(const String& input,uint8_t& kind,bool& fenced) {
+  String text=input,trimmed=input;trimmed.trim();
+  if(trimmed.startsWith("~~~")||(trimmed.length()>=3&&trimmed[0]==char(96)&&trimmed[1]==char(96)&&trimmed[2]==char(96))){
+    fenced=!fenced;kind=2;return richmd::Row{{fenced?"CODE:":"",richmd::Code}};
   }
-  if (fenced) { kind = 2; return text; }
-  if (text.startsWith("#")) {
-    while (text.startsWith("#")) text.remove(0, 1);
-    text.trim(); kind = 1;
-  } else if (text.startsWith(">")) {
-    text.remove(0, 1); text.trim(); text = "│ " + text; kind = 3;
-  } else if (text.startsWith("- [ ] ") || text.startsWith("- [x] ") || text.startsWith("- [X] ")) {
-    text = (text[3] == ' ' ? "☐ " : "☑ ") + text.substring(6);
-  } else if (text.startsWith("- ") || text.startsWith("* ") || text.startsWith("+ ")) {
-    text = "• " + text.substring(2);
+  if(fenced){kind=2;return richmd::Row{{text.c_str(),richmd::Code}};}
+  text=trimmed;uint8_t flags=0;
+  size_t hashes=0;while(hashes<text.length()&&text[hashes]=='#')++hashes;
+  if(hashes>=1&&hashes<=6&&hashes<text.length()&&text[hashes]==' '){
+    text.remove(0,hashes+1);text.trim();kind=1;flags=richmd::Bold;
+  }else if(text.startsWith(">")){
+    text.remove(0,1);text.trim();text="│ "+text;kind=3;flags=richmd::Italic;
+  }else if(text.startsWith("- [ ] ")||text.startsWith("- [x] ")||text.startsWith("- [X] ")){
+    text=(text[3]==' '?"☐ ":"☑ ")+text.substring(6);
+  }else if(text.startsWith("- ")||text.startsWith("* ")||text.startsWith("+ ")){
+    text="• "+text.substring(2);
   }
-  text.replace("**", ""); text.replace("__", ""); text.replace("~~", "");
-  if (text.length() >= 2 && text[0] == char(96) && text[text.length()-1] == char(96)) {
-    text.remove(0, 1); text.remove(text.length()-1); kind = 2;
-  } else text.replace(String(char(96)), "");
-  for (int pass = 0; pass < 12; ++pass) {
-    int l = text.indexOf('['), m = l < 0 ? -1 : text.indexOf("](", l);
-    int end = m < 0 ? -1 : text.indexOf(')', m + 2);
-    if (end < 0) break;
-    text = text.substring(0, l) + text.substring(l + 1, m) + text.substring(end + 1);
-  }
-  return text;
+  if(text=="---"||text=="***"||text=="___")return richmd::Row{{"──────────────────",0}};
+  return richmd::parse(text.c_str(),flags);
 }
-void showResult(const String &name, const String &text) {
+void showResult(const String &name,const String &text) {
   touchUi();
-  revealAnswer = (name=="AI ANSWER"||name=="TRANSCRIPT") && busy;
+  revealAnswer=(name=="AI ANSWER"||name=="TRANSCRIPT")&&busy;
   answerAt=millis();if(revealAnswer)hudMotion.set(hm::Answer,answerAt);
-  recording = false; busy = false; resultPage = true; title = name;
-  lines.clear(); lineStyles.clear(); topLine = 0; visibleResultEnd = 0;
-  ui.setFont(&fonts::efontCN_12); ui.setTextSize(1);
-  bool codeFence = false;
-  auto addWrapped = [&](String content, uint8_t style) {
-    if (lines.size() >= 500) return;
-    if (content.isEmpty()) { lines.push_back(""); lineStyles.push_back(style); return; }
-    String line, word;
-    const int width = style == 2 || style == 4 ? 208 : 218;
-    auto commit = [&]() {
-      if (lines.size() >= 500) return;
-      lines.push_back(line); lineStyles.push_back(style); line = "";
-    };
-    auto flushWord = [&]() {
-      if (word.isEmpty()) return;
-      const String candidate = line.isEmpty() ? word : line + " " + word;
-      if (ui.textWidth(candidate.c_str()) <= width) { line = candidate; word = ""; return; }
-      if (!line.isEmpty()) commit();
-      for (size_t j = 0; j < word.length();) {
-        const uint8_t c = uint8_t(word[j]);
-        size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-        if (j + n > word.length()) n = word.length() - j;
-        const String letter = word.substring(j, j + n);
-        if (!line.isEmpty() && ui.textWidth((line + letter).c_str()) > width) commit();
-        line += letter; j += n;
-      }
-      word = "";
-    };
-    for (size_t i = 0; i < content.length();) {
-      const uint8_t c = uint8_t(content[i]);
-      const size_t n = c < 0x80 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
-      if (c == ' ' || c == '\t') flushWord();
-      else if (i + n <= content.length()) word += content.substring(i, i + n);
-      i += n;
-    }
-    flushWord();
-    if (!line.isEmpty()) commit();
+  recording=false;busy=false;resultPage=true;title=name;
+  lines.clear();lineStyles.clear();richLines.clear();topLine=0;visibleResultEnd=0;
+  selectBodyFont();
+  bool codeFence=false;
+  auto addWrapped=[&](const richmd::Row& content,uint8_t style){
+    if(lines.size()>=500)return;
+    const int width=style==2?208:218;
+    const auto rows=richmd::wrap(content,width,[](const std::string& glyph,uint8_t flags){return measureRich(glyph,flags);},500-lines.size());
+    for(const auto& row:rows){lines.push_back("");lineStyles.push_back(style);richLines.push_back(row);}
   };
-  String raw = text.substring(0, std::min(size_t(text.length()), size_t(notesViewing ? 9000 : 6000)));
-  raw.replace("\r\n", "\n");
+  String raw=text;
+  size_t cap=std::min(size_t(raw.length()),size_t(notesViewing?9000:6000));
+  // Do not truncate inside the continuation bytes of a Unicode character.
+  while(cap<raw.length()&&cap&&(uint8_t(raw[cap])&0xc0)==0x80)--cap;
+  raw.remove(cap);
+  raw.replace("\r\n","\n");
   stickmath::Splitter splitter;
-  auto addPlain = [&](String segment) {
-    selectBodyFont();
-    uint8_t style = 0;
-    segment = compactMarkdownLine(segment,style,codeFence);
-    addWrapped(segment,style);
+  auto addPlain=[&](String segment){
+    uint8_t style=0;
+    auto content=markdownLine(segment,style,codeFence);
+    addWrapped(content,style);
   };
-  auto addMath = [&](const std::string& source) {
-    for(const auto& row:stickmath::wrap(source,measureMath,218,72)) {
+  auto addMath=[&](const std::string& source){
+    for(const auto& row:stickmath::wrap(source,measureMath,218,72)){
       if(lines.size()>=500)break;
-      if(row.math) {lines.push_back(String(row.source.c_str()));lineStyles.push_back(4);}
-      else {selectBodyFont();addWrapped(String(row.source.c_str()),2);}
+      if(row.math){lines.push_back(String(row.source.c_str()));lineStyles.push_back(4);richLines.emplace_back();}
+      else addWrapped(richmd::Row{{row.source,richmd::Code}},2);
     }
-    selectBodyFont();
   };
-  for (size_t from = 0; from < raw.length() && lines.size() < 500;) {
-    int end = raw.indexOf('\n', from);
-    if (end < 0) end = raw.length();
-    String segment = raw.substring(from, size_t(end));
-    String trimmed=segment;trimmed.trim();
-    if(codeFence || (!splitter.pending()&&(trimmed.startsWith("~~~") || (trimmed.length()>=3 && trimmed[0]==char(96)&&trimmed[1]==char(96)&&trimmed[2]==char(96)))))
-      addPlain(segment);
-    else {
-      for(const auto& span:stickmath::displaySpans(splitter.line(segment.c_str()))) {
+  for(size_t from=0;from<raw.length()&&lines.size()<500;){
+    int end=raw.indexOf('\n',from);if(end<0)end=raw.length();
+    String segment=raw.substring(from,size_t(end)),trimmed=segment;trimmed.trim();
+    const bool fenceMark=trimmed.startsWith("~~~")||(trimmed.length()>=3&&trimmed[0]==char(96)&&trimmed[1]==char(96)&&trimmed[2]==char(96));
+    if(codeFence||(!splitter.pending()&&fenceMark))addPlain(segment);
+    else{
+      auto spans=stickmath::displaySpans(splitter.line(segment.c_str()));
+      // A matched Markdown delimiter must not become a math subscript
+      // merely because bareMath sees e.g. "_word_" or a Unicode index.
+      if(spans.size()==1&&spans[0].math&&spans[0].text==std::string(segment.c_str())&&richmd::styled(richmd::parse(segment.c_str())))
+        addPlain(segment);
+      else for(const auto& span:spans){
         if(lines.size()>=500)break;
-        if(span.math) addMath(span.text);
+        if(span.math)addMath(span.text);
         else addPlain(String(span.text.c_str()));
       }
     }
-    from = size_t(end) + 1;
+    from=size_t(end)+1;
   }
   if(splitter.pending())addPlain(String(splitter.finish().c_str()));
-  if (lines.empty()) { lines.push_back("(empty)"); lineStyles.push_back(0); }
+  if(lines.empty()){lines.push_back("(empty)");lineStyles.push_back(0);richLines.emplace_back();}
   draw();
 }
 
@@ -1180,7 +1253,7 @@ void serviceWorker() {
     xSemaphoreGive(workerMutex);
   }
   if (!finished) {
-    if ((kind==JobKind::Recording||kind==JobKind::LiveRecording)&&preview!=livePreview){livePreview=preview;liveText.update(preview.c_str(),millis());}
+    if ((kind==JobKind::Recording||kind==JobKind::LiveRecording)&&preview!=livePreview){livePreview=preview;liveText.update(stage==JobStage::Thinking?richmd::preview(preview.c_str()):std::string(preview.c_str()),millis());}
     if ((kind == JobKind::Recording||kind==JobKind::LiveRecording) && !recording && !pendingSetup) {
       switch (stage) {
         case JobStage::Connecting: title = "CONNECTING"; message = "Waiting for Bluetooth..."; break;

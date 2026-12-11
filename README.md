@@ -1,3 +1,7 @@
+# HelperMic 0.7.1 — Rich Text
+
+Native bold, italic and bold-italic fonts; HTML underline and strike, inline code, links, highlights, combining underline/strike, checkboxes and UTF-8 wrapping. Missing common symbols get a small monochrome fallback; unsupported Unicode is shown as [U+code] rather than disappearing. Superscript/subscript digits share a consistent baseline. Existing LaTeX display retained. AI live preview strips completed inline markup; full styles are drawn on completion. This is a bounded Markdown subset, not a full CommonMark/HTML implementation. No new table grid or geometry engine in this patch.
+
 # HelperMic 0.7.0 — Live Engine (experimental)
 
 Install both BIN and APK. Android 13+: select System Android in Speech, enable Live Speech and save. Live AI in API enables SSE. PCM is sent in 8192-byte chunks; original recording retained on stick. A failed preview before FINISH falls back to WAV; FINISH is idempotent and never replays AI. Partial words animate with RGB565 fade, vertical motion and scrolling. Final response uses existing math layout. No phone microphone permission. Vendor STT external input and real Bluetooth latency require physical device testing. No new geometry/table engine in this release.
